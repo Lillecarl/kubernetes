@@ -17,10 +17,15 @@ limitations under the License.
 package openapiv3
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
-	"reflect"
+	"maps"
+	"slices"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
@@ -30,8 +35,8 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	"k8s.io/kube-openapi/pkg/cached"
 	"k8s.io/kube-openapi/pkg/handler3"
-	"k8s.io/kube-openapi/pkg/spec3"
 
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	informers "k8s.io/apiextensions-api/pkg/client/informers/externalversions/apiextensions/v1"
@@ -52,9 +57,13 @@ type Controller struct {
 
 	openAPIV3Service *handler3.OpenAPIService
 
-	// specs per version and per CRD name
+	// serialized specs per version and per CRD name. A parsed spec takes several
+	// times the memory.
 	lock             sync.Mutex
-	specsByGVandName map[schema.GroupVersion]map[string]*spec3.OpenAPI
+	specsByGVandName map[schema.GroupVersion]map[string][]byte
+	// builtByName maps the name of a CRD to the UID and generation that its
+	// specs were built from.
+	builtByName map[string]string
 }
 
 // NewController creates a new Controller with input CustomResourceDefinition informer
@@ -66,7 +75,8 @@ func NewController(crdInformer informers.CustomResourceDefinitionInformer) *Cont
 			workqueue.DefaultTypedControllerRateLimiter[string](),
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "crd_openapi_v3_controller"},
 		),
-		specsByGVandName: map[schema.GroupVersion]map[string]*spec3.OpenAPI{},
+		specsByGVandName: map[schema.GroupVersion]map[string][]byte{},
+		builtByName:      map[string]string{},
 	}
 
 	crdInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -103,12 +113,7 @@ func (c *Controller) Run(openAPIV3Service *handler3.OpenAPIService, stopCh <-cha
 		if !apiextensionshelpers.IsCRDConditionTrue(crd, apiextensionsv1.Established) {
 			continue
 		}
-		for _, v := range crd.Spec.Versions {
-			if !v.Served {
-				continue
-			}
-			c.buildV3Spec(crd, crd.Name, v.Name)
-		}
+		c.buildV3Specs(crd)
 	}
 
 	// only start one worker thread since its a slow moving API
@@ -163,17 +168,12 @@ func (c *Controller) sync(name string) error {
 		return nil
 	}
 
-	for _, v := range crd.Spec.Versions {
-		if !v.Served {
-			continue
-		}
-		c.buildV3Spec(crd, name, v.Name)
-	}
-
+	c.buildV3Specs(crd)
 	return nil
 }
 
 func (c *Controller) deleteCRD(name string) {
+	delete(c.builtByName, name)
 	for gv, crdListForGV := range c.specsByGVandName {
 		_, needOpenAPIUpdate := crdListForGV[name]
 		if needOpenAPIUpdate {
@@ -193,21 +193,20 @@ func (c *Controller) updateGroupVersion(gv schema.GroupVersion) error {
 		return nil
 	}
 
-	var specs []*spec3.OpenAPI
-	for _, spec := range c.specsByGVandName[gv] {
-		specs = append(specs, spec)
+	specs := make([][]byte, 0, len(c.specsByGVandName[gv]))
+	for _, name := range slices.Sorted(maps.Keys(c.specsByGVandName[gv])) {
+		specs = append(specs, c.specsByGVandName[gv][name])
 	}
 
-	mergedSpec, err := builder.MergeSpecsV3(specs...)
-	if err != nil {
-		return fmt.Errorf("failed to merge specs: %v", err)
-	}
-
-	c.openAPIV3Service.UpdateGroupVersion(groupVersionToOpenAPIV3Path(gv), mergedSpec)
+	// Merge on the first request: at startup this is called for each CRD.
+	c.openAPIV3Service.UpdateGroupVersionJSONLazy(groupVersionToOpenAPIV3Path(gv), cached.Once(cached.Func(func() ([]byte, string, error) {
+		merged, err := builder.MergeSerializedSpecsV3(specs...)
+		return merged, uuid.New().String(), err
+	})))
 	return nil
 }
 
-func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition, name, versionName string, v3 *spec3.OpenAPI) error {
+func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition, name, versionName string, v3 []byte) error {
 	gv := schema.GroupVersion{
 		Group:   crd.Spec.Group,
 		Version: versionName,
@@ -217,12 +216,12 @@ func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition
 	reason := "update"
 	if !ok {
 		reason = "add"
-		c.specsByGVandName[gv] = map[string]*spec3.OpenAPI{}
+		c.specsByGVandName[gv] = map[string][]byte{}
 	}
 
 	oldSpec, ok := c.specsByGVandName[gv][name]
 	if ok {
-		if reflect.DeepEqual(oldSpec, v3) {
+		if bytes.Equal(oldSpec, v3) {
 			// no changes to CRD
 			return nil
 		}
@@ -230,6 +229,26 @@ func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition
 	c.specsByGVandName[gv][name] = v3
 	regenerationCounter.With(map[string]string{"crd": name, "group": gv.Group, "version": gv.Version, "reason": reason})
 	return c.updateGroupVersion(gv)
+}
+
+// buildV3Specs builds the specs of all served versions of the CRD. It does
+// nothing if they were built from this UID and generation before: the specs
+// depend on crd.Spec only, and the informer resync and every status update
+// queue the CRD again.
+func (c *Controller) buildV3Specs(crd *apiextensionsv1.CustomResourceDefinition) {
+	built := fmt.Sprintf("%s,%d", crd.UID, crd.Generation)
+	if c.builtByName[crd.Name] == built {
+		return
+	}
+	for _, v := range crd.Spec.Versions {
+		if !v.Served {
+			continue
+		}
+		if err := c.buildV3Spec(crd, crd.Name, v.Name); err != nil {
+			built = ""
+		}
+	}
+	c.builtByName[crd.Name] = built
 }
 
 func (c *Controller) buildV3Spec(crd *apiextensionsv1.CustomResourceDefinition, name, versionName string) error {
@@ -241,7 +260,12 @@ func (c *Controller) buildV3Spec(crd *apiextensionsv1.CustomResourceDefinition, 
 		return err
 	}
 
-	c.updateCRDSpec(crd, name, versionName, v3)
+	serialized, err := json.Marshal(v3)
+	if err != nil {
+		return err
+	}
+
+	c.updateCRDSpec(crd, name, versionName, serialized)
 	return nil
 }
 
