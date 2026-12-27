@@ -17,7 +17,9 @@ limitations under the License.
 package builder
 
 import (
+	"encoding/json/jsontext"
 	"fmt"
+	"maps"
 	"strings"
 
 	"k8s.io/kube-openapi/pkg/aggregator"
@@ -97,6 +99,64 @@ func mergeSpec(dest, source *spec.Swagger) {
 		}
 		dest.Paths.Paths[k] = v
 	}
+}
+
+// SerializeSpec serializes the spec of a CRD for MergeSerializedSpecs. It leaves
+// out definitions and parameters that staticSpec has too: every CRD references
+// the same meta types.
+func SerializeSpec(staticSpec *aggregator.RawSpec, crdSpec *spec.Swagger) ([]byte, error) {
+	data, err := crdSpec.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	// Extensions such as x-kubernetes-validations are Go structs. Parse the
+	// spec, so that their members have the order that they get when a client
+	// or an aggregator parses and serializes the spec.
+	normalized := &spec.Swagger{}
+	if err := normalized.UnmarshalJSON(data); err != nil {
+		return nil, err
+	}
+	raw, err := aggregator.NewRawSpec(normalized)
+	if err != nil {
+		return nil, err
+	}
+	return raw.WithoutMembersOf(staticSpec).MarshalJSON()
+}
+
+// MergeSerializedSpecs does the same as MergeSpecs with the results of
+// SerializeSpec, and returns the serialized spec.
+func MergeSerializedSpecs(staticSpec *aggregator.RawSpec, crdSpecs ...[]byte) ([]byte, error) {
+	merged := &aggregator.RawSpec{
+		Root:        staticSpec.Root,
+		Paths:       maps.Clone(staticSpec.Paths),
+		Definitions: maps.Clone(staticSpec.Definitions),
+		Parameters:  maps.Clone(staticSpec.Parameters),
+	}
+	crdSpec := &aggregator.RawSpec{Definitions: map[string]jsontext.Value{}, Parameters: map[string]jsontext.Value{}}
+	for _, data := range crdSpecs {
+		s, err := aggregator.ParseRawSpec(data)
+		if err != nil {
+			return nil, err
+		}
+		if s.Paths == nil {
+			continue
+		}
+		// merge specs without checking conflicts, since the naming controller prevents
+		// conflicts between user-defined CRDs
+		if crdSpec.Paths == nil {
+			crdSpec.Paths = map[string]jsontext.Value{}
+		}
+		maps.Copy(crdSpec.Paths, s.Paths)
+		maps.Copy(crdSpec.Definitions, s.Definitions)
+		maps.Copy(crdSpec.Parameters, s.Parameters)
+	}
+
+	// The static spec has the highest priority. Resolve conflicts to prevent user-defined
+	// CRDs potentially overlapping the built-in apiextensions API
+	if err := aggregator.MergeRawSpecsIgnorePathConflictRenamingDefinitionsAndParameters(merged, crdSpec); err != nil {
+		return nil, err
+	}
+	return merged.MarshalJSON()
 }
 
 // MergeSpecsV3 merges OpenAPI v3 specs for CRDs
