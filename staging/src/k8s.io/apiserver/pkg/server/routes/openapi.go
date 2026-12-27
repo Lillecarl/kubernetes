@@ -17,6 +17,8 @@ limitations under the License.
 package routes
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 
 	restful "github.com/emicklei/go-restful/v3"
@@ -57,12 +59,49 @@ func (oa OpenAPI) InstallV2(c *restful.Container, mux *mux.PathRecorderMux) (*ha
 			return nil, "", err
 		}
 		spec.Definitions = handler.PruneDefaults(spec.Definitions)
+		if err := normalizeOperationExtensions(spec); err != nil {
+			klog.Errorf("Failed to build OpenAPI v2 spec: %v", err)
+			return nil, "", err
+		}
 		return spec, "openapi-v2-static", nil
 	}))
 	openAPIVersionedService := handler.NewOpenAPIServiceLazy(source)
 	openAPIVersionedService.RegisterOpenAPIVersionedService("/openapi/v2", mux)
 
 	return openAPIVersionedService, source
+}
+
+// normalizeOperationExtensions converts the extensions of operations to the
+// types that parsing their JSON gives. The value of
+// x-kubernetes-group-version-kind is a struct, whose members are serialized in
+// the order of its fields. kube-aggregator copies the paths of the served JSON
+// without parsing them, and expects the members sorted by name.
+func normalizeOperationExtensions(s *spec.Swagger) error {
+	if s.Paths == nil {
+		return nil
+	}
+	for _, item := range s.Paths.Paths {
+		for _, op := range []*spec.Operation{item.Get, item.Put, item.Post, item.Delete, item.Options, item.Head, item.Patch} {
+			if op == nil {
+				continue
+			}
+			for k, v := range op.Extensions {
+				if _, ok := v.(string); ok {
+					continue
+				}
+				data, err := json.Marshal(v)
+				if err != nil {
+					return fmt.Errorf("invalid extension %s: %w", k, err)
+				}
+				var normalized interface{}
+				if err := json.Unmarshal(data, &normalized); err != nil {
+					return fmt.Errorf("invalid extension %s: %w", k, err)
+				}
+				op.Extensions[k] = normalized
+			}
+		}
+	}
+	return nil
 }
 
 // InstallV3 adds the static group/versions defined in the RegisteredWebServices to the OpenAPI v3 spec.

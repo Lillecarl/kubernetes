@@ -65,8 +65,8 @@ const (
 // The apiService object is used to sort specs with their priorities.
 type openAPISpecInfo struct {
 	apiService v1.APIService
-	// spec is the cached OpenAPI spec
-	spec cached.LastSuccess[*spec.Swagger]
+	// spec is the cached OpenAPI spec, serialized
+	spec cached.LastSuccess[[]byte]
 
 	// The downloader is used only for non-local apiservices to
 	// re-update the spec every so often.
@@ -93,7 +93,13 @@ func buildAndRegisterSpecAggregatorForLocalServices(downloader *Downloader, lazy
 		downloader:            downloader,
 		specsByAPIServiceName: map[string]*openAPISpecInfo{},
 	}
-	s.addLocalSpec(fmt.Sprintf(localDelegateChainNamePattern, 0), lazyAggregatorSpec)
+	s.addLocalSpec(fmt.Sprintf(localDelegateChainNamePattern, 0), cached.Transform(func(s *spec.Swagger, etag string, err error) ([]byte, string, error) {
+		if err != nil {
+			return nil, "", err
+		}
+		json, err := s.MarshalJSON()
+		return json, etag, err
+	}, lazyAggregatorSpec))
 	for i, handler := range delegationHandlers {
 		name := fmt.Sprintf(localDelegateChainNamePattern, i+1)
 
@@ -101,7 +107,7 @@ func buildAndRegisterSpecAggregatorForLocalServices(downloader *Downloader, lazy
 		s.addLocalSpec(name, spec)
 	}
 
-	s.openAPIVersionedService = handler.NewOpenAPIServiceLazy(s.buildMergeSpecLocked())
+	s.openAPIVersionedService = handler.NewOpenAPIServiceJSONLazy(s.buildMergeSpecLocked())
 	s.openAPIVersionedService.RegisterOpenAPIVersionedService("/openapi/v2", instrumentedPathHandler{delegate: pathHandler})
 	return s
 }
@@ -163,7 +169,7 @@ func BuildAndRegisterAggregator(downloader *Downloader, delegationTarget server.
 	return s, nil
 }
 
-func (s *specAggregator) addLocalSpec(name string, cachedSpec cached.Value[*spec.Swagger]) {
+func (s *specAggregator) addLocalSpec(name string, cachedSpec cached.Value[[]byte]) {
 	service := v1.APIService{}
 	service.Name = name
 	info := &openAPISpecInfo{
@@ -174,44 +180,53 @@ func (s *specAggregator) addLocalSpec(name string, cachedSpec cached.Value[*spec
 }
 
 // buildMergeSpecLocked creates a new cached mergeSpec from the list of cached specs.
-func (s *specAggregator) buildMergeSpecLocked() cached.Value[*spec.Swagger] {
+// It holds and returns serialized specs.
+func (s *specAggregator) buildMergeSpecLocked() cached.Value[[]byte] {
 	apiServices := make([]*v1.APIService, 0, len(s.specsByAPIServiceName))
 	for k := range s.specsByAPIServiceName {
 		apiServices = append(apiServices, &s.specsByAPIServiceName[k].apiService)
 	}
 	sortByPriority(apiServices)
-	caches := make([]cached.Value[*spec.Swagger], len(apiServices))
+	caches := make([]cached.Value[[]byte], len(apiServices))
 	for i, apiService := range apiServices {
 		caches[i] = &(s.specsByAPIServiceName[apiService.Name].spec)
 	}
 
-	return cached.MergeList(func(results []cached.Result[*spec.Swagger]) (*spec.Swagger, string, error) {
-		var merged *spec.Swagger
+	return cached.MergeList(func(results []cached.Result[[]byte]) ([]byte, string, error) {
+		var merged *aggregator.RawSpec
 		etags := make([]string, 0, len(results))
 		for _, specInfo := range results {
-			result, etag, err := specInfo.Get()
+			json, etag, err := specInfo.Get()
 			if err != nil {
 				// APIService name and err message will be included in
 				// the error message as part of decorateError
 				klog.Warning(err)
 				continue
 			}
+			result, err := aggregator.ParseRawSpec(json)
+			if err != nil {
+				klog.Warningf("Skipping an invalid OpenAPI spec: %v", err)
+				continue
+			}
 			if merged == nil {
-				merged = &spec.Swagger{}
-				*merged = *result
 				// Paths, Definitions and parameters are set by
-				// MergeSpecsIgnorePathConflictRenamingDefinitionsAndParameters
-				merged.Paths = nil
-				merged.Definitions = nil
-				merged.Parameters = nil
+				// MergeRawSpecsIgnorePathConflictRenamingDefinitionsAndParameters
+				merged = &aggregator.RawSpec{Root: result.Root}
 			}
 			etags = append(etags, etag)
-			if err := aggregator.MergeSpecsIgnorePathConflictRenamingDefinitionsAndParameters(merged, result); err != nil {
+			if err := aggregator.MergeRawSpecsIgnorePathConflictRenamingDefinitionsAndParameters(merged, result); err != nil {
 				return nil, "", fmt.Errorf("failed to build merge specs: %v", err)
 			}
 		}
+		if merged == nil {
+			return nil, "", errors.New("no OpenAPI spec is available")
+		}
+		json, err := merged.MarshalJSON()
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to serialize merged specs: %v", err)
+		}
 		// Printing the etags list is stable because it is sorted.
-		return merged, fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%#v", etags)))), nil
+		return json, fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%#v", etags)))), nil
 	}, caches)
 }
 
@@ -223,15 +238,7 @@ func (s *specAggregator) updateServiceLocked(name string) error {
 		return ErrAPIServiceNotFound
 	}
 	result, etag, err := specInfo.downloader.Get()
-	filteredResult := cached.Transform[*spec.Swagger](func(result *spec.Swagger, etag string, err error) (*spec.Swagger, string, error) {
-		if err != nil {
-			return nil, "", err
-		}
-		group := specInfo.apiService.Spec.Group
-		version := specInfo.apiService.Spec.Version
-		return aggregator.FilterSpecByPathsWithoutSideEffects(result, []string{"/apis/" + group + "/" + version + "/"}), etag, nil
-	}, cached.Result[*spec.Swagger]{Value: result, Etag: etag, Err: err})
-	specInfo.spec.Store(filteredResult)
+	specInfo.spec.Store(cached.Result[[]byte]{Value: result, Etag: etag, Err: err})
 	return err
 }
 
@@ -255,11 +262,11 @@ func (s *specAggregator) AddUpdateAPIService(apiService *v1.APIService, handler 
 	if !exists {
 		specInfo := &openAPISpecInfo{
 			apiService: *apiService,
-			downloader: NewCacheableDownloader(apiService.Name, s.downloader, handler),
+			downloader: NewCacheableDownloader(apiService.Name, s.downloader, handler, "/apis/"+apiService.Spec.Group+"/"+apiService.Spec.Version+"/"),
 		}
-		specInfo.spec.Store(cached.Result[*spec.Swagger]{Err: fmt.Errorf("spec for apiservice %s is not yet available", apiService.Name)})
+		specInfo.spec.Store(cached.Result[[]byte]{Err: fmt.Errorf("spec for apiservice %s is not yet available", apiService.Name)})
 		s.specsByAPIServiceName[apiService.Name] = specInfo
-		s.openAPIVersionedService.UpdateSpecLazy(s.buildMergeSpecLocked())
+		s.openAPIVersionedService.UpdateJSONLazy(s.buildMergeSpecLocked())
 	} else {
 		existingSpec.apiService = *apiService
 		existingSpec.downloader.UpdateHandler(handler)
@@ -279,5 +286,5 @@ func (s *specAggregator) RemoveAPIService(apiServiceName string) {
 	}
 	delete(s.specsByAPIServiceName, apiServiceName)
 	// Re-create the mergeSpec for the new list of apiservices
-	s.openAPIVersionedService.UpdateSpecLazy(s.buildMergeSpecLocked())
+	s.openAPIVersionedService.UpdateJSONLazy(s.buildMergeSpecLocked())
 }
