@@ -55,6 +55,9 @@ type Controller struct {
 	// specs per version and per CRD name
 	lock             sync.Mutex
 	specsByGVandName map[schema.GroupVersion]map[string]*spec3.OpenAPI
+	// builtByName maps the name of a CRD to the UID and generation that its
+	// specs were built from.
+	builtByName map[string]string
 }
 
 // NewController creates a new Controller with input CustomResourceDefinition informer
@@ -67,6 +70,7 @@ func NewController(crdInformer informers.CustomResourceDefinitionInformer) *Cont
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "crd_openapi_v3_controller"},
 		),
 		specsByGVandName: map[schema.GroupVersion]map[string]*spec3.OpenAPI{},
+		builtByName:      map[string]string{},
 	}
 
 	crdInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -103,12 +107,7 @@ func (c *Controller) Run(openAPIV3Service *handler3.OpenAPIService, stopCh <-cha
 		if !apiextensionshelpers.IsCRDConditionTrue(crd, apiextensionsv1.Established) {
 			continue
 		}
-		for _, v := range crd.Spec.Versions {
-			if !v.Served {
-				continue
-			}
-			c.buildV3Spec(crd, crd.Name, v.Name)
-		}
+		c.buildV3Specs(crd)
 	}
 
 	// only start one worker thread since its a slow moving API
@@ -163,17 +162,12 @@ func (c *Controller) sync(name string) error {
 		return nil
 	}
 
-	for _, v := range crd.Spec.Versions {
-		if !v.Served {
-			continue
-		}
-		c.buildV3Spec(crd, name, v.Name)
-	}
-
+	c.buildV3Specs(crd)
 	return nil
 }
 
 func (c *Controller) deleteCRD(name string) {
+	delete(c.builtByName, name)
 	for gv, crdListForGV := range c.specsByGVandName {
 		_, needOpenAPIUpdate := crdListForGV[name]
 		if needOpenAPIUpdate {
@@ -230,6 +224,26 @@ func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition
 	c.specsByGVandName[gv][name] = v3
 	regenerationCounter.With(map[string]string{"crd": name, "group": gv.Group, "version": gv.Version, "reason": reason})
 	return c.updateGroupVersion(gv)
+}
+
+// buildV3Specs builds the specs of all served versions of the CRD. It does
+// nothing if they were built from this UID and generation before: the specs
+// depend on crd.Spec only, and the informer resync and every status update
+// queue the CRD again.
+func (c *Controller) buildV3Specs(crd *apiextensionsv1.CustomResourceDefinition) {
+	built := fmt.Sprintf("%s,%d", crd.UID, crd.Generation)
+	if c.builtByName[crd.Name] == built {
+		return
+	}
+	for _, v := range crd.Spec.Versions {
+		if !v.Served {
+			continue
+		}
+		if err := c.buildV3Spec(crd, crd.Name, v.Name); err != nil {
+			built = ""
+		}
+	}
+	c.builtByName[crd.Name] = built
 }
 
 func (c *Controller) buildV3Spec(crd *apiextensionsv1.CustomResourceDefinition, name, versionName string) error {
