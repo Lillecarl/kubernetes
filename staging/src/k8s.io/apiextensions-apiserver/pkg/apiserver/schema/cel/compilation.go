@@ -131,75 +131,52 @@ func Compile(s *schema.Structural, declType *apiservercel.DeclType, perCallLimit
 	}
 	celRules := s.XValidations
 
-	oldSelfEnvSet, optionalOldSelfEnvSet, err := prepareEnvSet(baseEnvSet, declType)
-	if err != nil {
-		return nil, err
-	}
+	scopedType := declType.MaybeAssignTypeName(generateUniqueSelfTypeName())
+	// Most schemas need only one of the two environments, and to extend one is
+	// a large part of the cost of a rule.
+	var oldSelfEnvSet, optionalOldSelfEnvSet *environment.EnvSet
 	estimator := newCostEstimator(declType)
 	// compResults is the return value which saves a list of compilation results in the same order as x-kubernetes-validations rules.
 	compResults := make([]CompilationResult, len(celRules))
 	maxCardinality := maxCardinality(declType.MinSerializedSize)
 	for i, rule := range celRules {
-		ruleEnvSet := oldSelfEnvSet
+		ruleEnvSet, oldSelfType := &oldSelfEnvSet, scopedType.CelType()
 		if rule.OptionalOldSelf != nil && *rule.OptionalOldSelf {
-			ruleEnvSet = optionalOldSelfEnvSet
+			ruleEnvSet, oldSelfType = &optionalOldSelfEnvSet, types.NewOptionalType(scopedType.CelType())
 		}
-		compResults[i] = compileRule(s, rule, ruleEnvSet, envLoader, estimator, maxCardinality, perCallLimit)
+		if *ruleEnvSet == nil {
+			var err error
+			if *ruleEnvSet, err = extendEnvSet(baseEnvSet, scopedType, oldSelfType); err != nil {
+				return nil, err
+			}
+		}
+		compResults[i] = compileRule(s, rule, *ruleEnvSet, envLoader, estimator, maxCardinality, perCallLimit)
 	}
 
 	return compResults, nil
 }
 
-func prepareEnvSet(baseEnvSet *environment.EnvSet, declType *apiservercel.DeclType) (oldSelfEnvSet *environment.EnvSet, optionalOldSelfEnvSet *environment.EnvSet, err error) {
-	scopedType := declType.MaybeAssignTypeName(generateUniqueSelfTypeName())
-
-	oldSelfEnvSet, err = baseEnvSet.Extend(
+// extendEnvSet returns baseEnvSet with the variables self, of type selfType, and oldSelf.
+func extendEnvSet(baseEnvSet *environment.EnvSet, selfType *apiservercel.DeclType, oldSelfType *cel.Type) (*environment.EnvSet, error) {
+	return baseEnvSet.Extend(
 		environment.VersionedOptions{
 			// Feature epoch was actually 1.23, but we artificially set it to 1.0 because these
 			// options should always be present.
 			IntroducedVersion: version.MajorMinor(1, 0),
 			EnvOptions: []cel.EnvOption{
-				cel.Variable(ScopedVarName, scopedType.CelType()),
+				cel.Variable(ScopedVarName, selfType.CelType()),
 			},
 			DeclTypes: []*apiservercel.DeclType{
-				scopedType,
+				selfType,
 			},
 		},
 		environment.VersionedOptions{
 			IntroducedVersion: version.MajorMinor(1, 24),
 			EnvOptions: []cel.EnvOption{
-				cel.Variable(OldScopedVarName, scopedType.CelType()),
+				cel.Variable(OldScopedVarName, oldSelfType),
 			},
 		},
 	)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	optionalOldSelfEnvSet, err = baseEnvSet.Extend(
-		environment.VersionedOptions{
-			// Feature epoch was actually 1.23, but we artificially set it to 1.0 because these
-			// options should always be present.
-			IntroducedVersion: version.MajorMinor(1, 0),
-			EnvOptions: []cel.EnvOption{
-				cel.Variable(ScopedVarName, scopedType.CelType()),
-			},
-			DeclTypes: []*apiservercel.DeclType{
-				scopedType,
-			},
-		},
-		environment.VersionedOptions{
-			IntroducedVersion: version.MajorMinor(1, 24),
-			EnvOptions: []cel.EnvOption{
-				cel.Variable(OldScopedVarName, types.NewOptionalType(scopedType.CelType())),
-			},
-		},
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return oldSelfEnvSet, optionalOldSelfEnvSet, nil
 }
 
 func compileRule(s *schema.Structural, rule apiextensions.ValidationRule, envSet *environment.EnvSet, envLoader EnvLoader, estimator *library.CostEstimator, maxCardinality uint64, perCallLimit uint64) (compilationResult CompilationResult) {
