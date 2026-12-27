@@ -154,8 +154,15 @@ type listMerger[T, V any] struct {
 	lock      sync.Mutex
 	mergeFn   func([]Result[T]) (V, string, error)
 	delegates []Value[T]
-	cache     []Result[T]
-	result    Result[V]
+	// merged identifies the inputs of the last merge. It does not hold their
+	// values: an input that nothing else references can be garbage collected.
+	merged []inputVersion
+	result Result[V]
+}
+
+type inputVersion struct {
+	etag   string
+	failed bool
 }
 
 func (c *listMerger[T, V]) prepareResultsLocked() []Result[T] {
@@ -181,18 +188,18 @@ func (c *listMerger[T, V]) prepareResultsLocked() []Result[T] {
 }
 
 func (c *listMerger[T, V]) needsRunningLocked(results []Result[T]) bool {
-	if c.cache == nil {
+	if c.merged == nil {
 		return true
 	}
 	if c.result.Err != nil {
 		return true
 	}
-	if len(results) != len(c.cache) {
-		panic(fmt.Errorf("invalid number of results: %v (expected %v)", len(results), len(c.cache)))
+	if len(results) != len(c.merged) {
+		panic(fmt.Errorf("invalid number of results: %v (expected %v)", len(results), len(c.merged)))
 	}
-	for i, oldResult := range c.cache {
+	for i, old := range c.merged {
 		newResult := results[i]
-		if newResult.Etag != oldResult.Etag || newResult.Err != nil || oldResult.Err != nil {
+		if newResult.Etag != old.etag || newResult.Err != nil || old.failed {
 			return true
 		}
 	}
@@ -204,8 +211,11 @@ func (c *listMerger[T, V]) Get() (V, string, error) {
 	defer c.lock.Unlock()
 	cacheResults := c.prepareResultsLocked()
 	if c.needsRunningLocked(cacheResults) {
-		c.cache = cacheResults
-		c.result.Value, c.result.Etag, c.result.Err = c.mergeFn(c.cache)
+		c.merged = make([]inputVersion, len(cacheResults))
+		for i, r := range cacheResults {
+			c.merged[i] = inputVersion{etag: r.Etag, failed: r.Err != nil}
+		}
+		c.result.Value, c.result.Etag, c.result.Err = c.mergeFn(cacheResults)
 	}
 	return c.result.Value, c.result.Etag, c.result.Err
 }
@@ -241,6 +251,8 @@ type once[T any] struct {
 func (c *once[T]) Get() (T, string, error) {
 	c.once.Do(func() {
 		c.result.Value, c.result.Etag, c.result.Err = c.data.Get()
+		// The source is never called again. Release what it holds.
+		c.data = nil
 	})
 	return c.result.Value, c.result.Etag, c.result.Err
 }
@@ -273,16 +285,15 @@ type LastSuccess[T any] struct {
 var _ Replaceable[[]byte] = &LastSuccess[[]byte]{}
 
 func (c *LastSuccess[T]) Get() (T, string, error) {
-	success := c.success.Load()
 	value, etag, err := c.Atomic.Get()
 	if err == nil {
-		if success == nil {
-			c.success.CompareAndSwap(nil, &Result[T]{Value: value, Etag: etag, Err: err})
-		}
-		return value, etag, err
+		// Replace the previous success, also when the etag is the same:
+		// otherwise the value it holds can never be garbage collected.
+		c.success.Store(&Result[T]{Value: value, Etag: etag})
+		return value, etag, nil
 	}
 
-	if success != nil {
+	if success := c.success.Load(); success != nil {
 		return success.Value, success.Etag, success.Err
 	}
 

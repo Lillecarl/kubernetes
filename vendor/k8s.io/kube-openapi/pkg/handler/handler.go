@@ -60,31 +60,35 @@ type timedSpec struct {
 // OpenAPIService is the service responsible for serving OpenAPI spec. It has
 // the ability to safely change the spec while serving it.
 type OpenAPIService struct {
-	specCache  cached.LastSuccess[*spec.Swagger]
+	// source is the serialized spec. The service holds no parsed spec: it
+	// takes several times the memory of its JSON.
+	source     cached.LastSuccess[[]byte]
 	jsonCache  cached.Value[timedSpec]
 	protoCache cached.Value[timedSpec]
 }
 
 // NewOpenAPIService builds an OpenAPIService starting with the given spec.
 func NewOpenAPIService(swagger *spec.Swagger) *OpenAPIService {
-	return NewOpenAPIServiceLazy(cached.Static(swagger, uuid.New().String()))
+	return NewOpenAPIServiceJSONLazy(marshalOnce(swagger))
 }
 
 // NewOpenAPIServiceLazy builds an OpenAPIService from lazy spec.
 func NewOpenAPIServiceLazy(swagger cached.Value[*spec.Swagger]) *OpenAPIService {
-	o := &OpenAPIService{}
-	o.UpdateSpecLazy(swagger)
+	return NewOpenAPIServiceJSONLazy(marshalLazy(swagger))
+}
 
-	o.jsonCache = cached.Transform[*spec.Swagger](func(spec *spec.Swagger, etag string, err error) (timedSpec, string, error) {
-		if err != nil {
-			return timedSpec{}, "", err
-		}
-		json, err := spec.MarshalJSON()
+// NewOpenAPIServiceJSONLazy builds an OpenAPIService from a lazy spec that is
+// serialized already. See UpdateJSONLazy.
+func NewOpenAPIServiceJSONLazy(json cached.Value[[]byte]) *OpenAPIService {
+	o := &OpenAPIService{}
+	o.UpdateJSONLazy(json)
+
+	o.jsonCache = cached.Transform[[]byte](func(json []byte, etag string, err error) (timedSpec, string, error) {
 		if err != nil {
 			return timedSpec{}, "", err
 		}
 		return timedSpec{spec: json, lastModified: time.Now()}, computeETag(json), nil
-	}, &o.specCache)
+	}, &o.source)
 	o.protoCache = cached.Transform(func(ts timedSpec, etag string, err error) (timedSpec, string, error) {
 		if err != nil {
 			return timedSpec{}, "", err
@@ -100,12 +104,33 @@ func NewOpenAPIServiceLazy(swagger cached.Value[*spec.Swagger]) *OpenAPIService 
 }
 
 func (o *OpenAPIService) UpdateSpec(swagger *spec.Swagger) error {
-	o.UpdateSpecLazy(cached.Static(swagger, uuid.New().String()))
+	o.UpdateJSONLazy(marshalOnce(swagger))
 	return nil
 }
 
 func (o *OpenAPIService) UpdateSpecLazy(swagger cached.Value[*spec.Swagger]) {
-	o.specCache.Store(swagger)
+	o.UpdateJSONLazy(marshalLazy(swagger))
+}
+
+// UpdateJSONLazy replaces the served spec with one that is serialized already.
+// The bytes are served as they are, and must not be modified afterwards.
+func (o *OpenAPIService) UpdateJSONLazy(json cached.Value[[]byte]) {
+	o.source.Store(json)
+}
+
+func marshalLazy(swagger cached.Value[*spec.Swagger]) cached.Value[[]byte] {
+	return cached.Transform(func(swagger *spec.Swagger, etag string, err error) ([]byte, string, error) {
+		if err != nil {
+			return nil, "", err
+		}
+		json, err := swagger.MarshalJSON()
+		return json, etag, err
+	}, swagger)
+}
+
+// marshalOnce releases swagger after the first successful or failed use.
+func marshalOnce(swagger *spec.Swagger) cached.Value[[]byte] {
+	return cached.Once(marshalLazy(cached.Static(swagger, uuid.New().String())))
 }
 
 func ToProtoBinary(json []byte) ([]byte, error) {

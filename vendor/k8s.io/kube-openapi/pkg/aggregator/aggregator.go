@@ -18,6 +18,7 @@ package aggregator
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
 	"strings"
@@ -230,87 +231,26 @@ func mergeSpecs(dest, source *spec.Swagger, renameModelConflicts, renameParamete
 	}
 
 	// Check for model conflicts and rename to make definitions conflict-free (modulo different GVKs)
-	usedNames := map[string]bool{}
-	for k := range dest.Definitions {
-		usedNames[k] = true
-	}
-	renames := map[string]string{}
-DEFINITIONLOOP:
-	for k, v := range source.Definitions {
-		existing, found := dest.Definitions[k]
-		if !found || deepEqualDefinitionsModuloGVKs(&existing, &v) {
-			// skip for now, we copy them after the rename loop
-			continue
-		}
-
-		if !renameModelConflicts {
-			return fmt.Errorf("model name conflict in merging OpenAPI spec: %s", k)
-		}
-
-		// Reuse previously renamed model if one exists
-		var newName string
-		i := 1
-		for found {
-			i++
-			newName = fmt.Sprintf("%s_v%d", k, i)
-			existing, found = dest.Definitions[newName]
-			if found && deepEqualDefinitionsModuloGVKs(&existing, &v) {
-				renames[k] = newName
-				continue DEFINITIONLOOP
+	if !renameModelConflicts {
+		for k, v := range source.Definitions {
+			if existing, found := dest.Definitions[k]; found && !deepEqualDefinitionsModuloGVKs(&existing, &v) {
+				return fmt.Errorf("model name conflict in merging OpenAPI spec: %s", k)
 			}
 		}
-
-		_, foundInSource := source.Definitions[newName]
-		for usedNames[newName] || foundInSource {
-			i++
-			newName = fmt.Sprintf("%s_v%d", k, i)
-			_, foundInSource = source.Definitions[newName]
-		}
-		renames[k] = newName
-		usedNames[newName] = true
 	}
+	renames := conflictRenames(dest.Definitions, source.Definitions, deepEqualDefinitionsModuloGVKs)
 	source = renameDefinitions(source, renames)
 
 	// Check for parameter conflicts and rename to make parameters conflict-free
-	usedNames = map[string]bool{}
-	for k := range dest.Parameters {
-		usedNames[k] = true
-	}
-	renames = map[string]string{}
-PARAMETERLOOP:
-	for k, p := range source.Parameters {
-		existing, found := dest.Parameters[k]
-		if !found || reflect.DeepEqual(&existing, &p) {
-			// skip for now, we copy them after the rename loop
-			continue
-		}
-
-		if !renameParameterConflicts {
-			return fmt.Errorf("parameter name conflict in merging OpenAPI spec: %s", k)
-		}
-
-		// Reuse previously renamed parameter if one exists
-		var newName string
-		i := 1
-		for found {
-			i++
-			newName = fmt.Sprintf("%s_v%d", k, i)
-			existing, found = dest.Parameters[newName]
-			if found && reflect.DeepEqual(&existing, &p) {
-				renames[k] = newName
-				continue PARAMETERLOOP
+	equalParameters := func(p1, p2 *spec.Parameter) bool { return reflect.DeepEqual(p1, p2) }
+	if !renameParameterConflicts {
+		for k, p := range source.Parameters {
+			if existing, found := dest.Parameters[k]; found && !equalParameters(&existing, &p) {
+				return fmt.Errorf("parameter name conflict in merging OpenAPI spec: %s", k)
 			}
 		}
-
-		_, foundInSource := source.Parameters[newName]
-		for usedNames[newName] || foundInSource {
-			i++
-			newName = fmt.Sprintf("%s_v%d", k, i)
-			_, foundInSource = source.Parameters[newName]
-		}
-		renames[k] = newName
-		usedNames[newName] = true
 	}
+	renames = conflictRenames(dest.Parameters, source.Parameters, equalParameters)
 	source = renameParameters(source, renames)
 
 	// Now without conflict (modulo different GVKs), copy definitions to dest
@@ -323,7 +263,12 @@ PARAMETERLOOP:
 		} else if merged, changed, err := mergedGVKs(&existing, &v); err != nil {
 			return err
 		} else if changed {
-			existing.Extensions[gvkKey] = merged
+			// The definition may be shared with the document it was copied from.
+			extensions := make(spec.Extensions, len(existing.Extensions)+1)
+			maps.Copy(extensions, existing.Extensions)
+			extensions[gvkKey] = merged
+			existing.Extensions = extensions
+			dest.Definitions[k] = existing
 		}
 	}
 
@@ -350,6 +295,47 @@ PARAMETERLOOP:
 	}
 
 	return nil
+}
+
+// conflictRenames returns new names for the members of source that have the same
+// name as a different member of dest. A new name can be that of an equal member
+// of dest which was renamed before.
+func conflictRenames[M ~map[string]V, V any](dest, source M, equal func(a, b *V) bool) map[string]string {
+	usedNames := map[string]bool{}
+	for k := range dest {
+		usedNames[k] = true
+	}
+	renames := map[string]string{}
+LOOP:
+	for k, v := range source {
+		existing, found := dest[k]
+		if !found || equal(&existing, &v) {
+			continue
+		}
+
+		// Reuse a previously renamed member if one exists
+		var newName string
+		i := 1
+		for found {
+			i++
+			newName = fmt.Sprintf("%s_v%d", k, i)
+			existing, found = dest[newName]
+			if found && equal(&existing, &v) {
+				renames[k] = newName
+				continue LOOP
+			}
+		}
+
+		_, foundInSource := source[newName]
+		for usedNames[newName] || foundInSource {
+			i++
+			newName = fmt.Sprintf("%s_v%d", k, i)
+			_, foundInSource = source[newName]
+		}
+		renames[k] = newName
+		usedNames[newName] = true
+	}
+	return renames
 }
 
 // deepEqualDefinitionsModuloGVKs compares s1 and s2, but ignores the x-kubernetes-group-version-kind extension.
