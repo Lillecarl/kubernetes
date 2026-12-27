@@ -799,19 +799,11 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 			utilruntime.HandleError(err)
 			return nil, fmt.Errorf("the server could not properly serve the CR schema")
 		}
-		var internalSchemaProps *apiextensionsinternal.JSONSchemaProps
-		var internalValidationSchema *apiextensionsinternal.CustomResourceValidation
+		var schemaProps *apiextensionsv1.JSONSchemaProps
 		if validationSchema != nil {
-			internalValidationSchema = &apiextensionsinternal.CustomResourceValidation{}
-			if err := apiextensionsv1conversion.Convert_v1_CustomResourceValidation_To_apiextensions_CustomResourceValidation(validationSchema, internalValidationSchema, nil); err != nil {
-				return nil, fmt.Errorf("failed to convert CRD validation to internal version: %v", err)
-			}
-			internalSchemaProps = internalValidationSchema.OpenAPIV3Schema
+			schemaProps = validationSchema.OpenAPIV3Schema
 		}
-		validator, _, err := apiservervalidation.NewSchemaValidator(internalSchemaProps)
-		if err != nil {
-			return nil, err
-		}
+		validator := newLazySchemaValidator(schemaProps)
 
 		var statusSpec *apiextensionsinternal.CustomResourceSubresourceStatus
 		var statusValidator apiservervalidation.SchemaValidator
@@ -823,12 +815,9 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 				return nil, fmt.Errorf("failed converting CRD status subresource to internal version: %v", err)
 			}
 			// for the status subresource, validate only against the status schema
-			if internalValidationSchema != nil && internalValidationSchema.OpenAPIV3Schema != nil && internalValidationSchema.OpenAPIV3Schema.Properties != nil {
-				if statusSchema, ok := internalValidationSchema.OpenAPIV3Schema.Properties["status"]; ok {
-					statusValidator, _, err = apiservervalidation.NewSchemaValidator(&statusSchema)
-					if err != nil {
-						return nil, err
-					}
+			if schemaProps != nil {
+				if statusSchema, ok := schemaProps.Properties["status"]; ok {
+					statusValidator = newLazySchemaValidator(&statusSchema)
 				}
 			}
 		}
@@ -1073,6 +1062,22 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 	r.customStorage.Store(storageMap2)
 
 	return ret, nil
+}
+
+// newLazySchemaValidator returns a validator that is built on its first use.
+// Only writes use it, and it takes several times the memory of the schema.
+func newLazySchemaValidator(schemaProps *apiextensionsv1.JSONSchemaProps) apiservervalidation.SchemaValidator {
+	return apiservervalidation.NewLazySchemaValidator(func() (apiservervalidation.SchemaValidator, error) {
+		var internalSchemaProps *apiextensionsinternal.JSONSchemaProps
+		if schemaProps != nil {
+			internalSchemaProps = &apiextensionsinternal.JSONSchemaProps{}
+			if err := apiextensionsv1conversion.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(schemaProps, internalSchemaProps, nil); err != nil {
+				return nil, fmt.Errorf("failed to convert CRD validation to internal version: %w", err)
+			}
+		}
+		validator, _, err := apiservervalidation.NewSchemaValidator(internalSchemaProps)
+		return validator, err
+	})
 }
 
 // getStatusResetFields returns the reset fields which include all versions for the status subresource of the CRD.
