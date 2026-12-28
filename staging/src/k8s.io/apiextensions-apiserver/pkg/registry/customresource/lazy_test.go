@@ -25,17 +25,14 @@ import (
 )
 
 func TestStrategiesShareCELValidator(t *testing.T) {
-	withRules := &structuralschema.Structural{
-		Generic: structuralschema.Generic{Type: "object"},
-		ValidationExtensions: structuralschema.ValidationExtensions{
-			XValidations: apiextensionsv1.ValidationRules{{Rule: "has(self.metadata)"}},
-		},
-	}
+	withRules := &structuralschema.Structural{Generic: structuralschema.Generic{Type: "object"}}
 	strategy := NewStrategy(nil, true, schema.GroupVersionKind{}, nil, nil, withRules, nil, nil, nil)
 	status := NewStatusStrategy(strategy)
+	// Only a validator that is built after this line has the rule.
+	withRules.XValidations = apiextensionsv1.ValidationRules{{Rule: "has(self.metadata)"}}
 	first := strategy.getCELValidator()
 	if first == nil {
-		t.Fatal("expected a CEL validator")
+		t.Fatal("the CEL validator is built before its first use")
 	}
 	if second := status.customResourceStrategy.getCELValidator(); second != first {
 		t.Error("the CEL programs are compiled twice")
