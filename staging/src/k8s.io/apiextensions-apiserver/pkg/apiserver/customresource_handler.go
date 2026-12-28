@@ -1410,7 +1410,8 @@ func (v *unstructuredSchemaCoercer) apply(u *unstructured.Unstructured) (unknown
 	if err != nil {
 		return nil, err
 	}
-	objectMeta, foundObjectMeta, metaUnknownFields, err := schemaobjectmeta.GetObjectMetaWithOptions(u.Object, schemaobjectmeta.ObjectMetaOptions{
+	withoutFieldsV1, fieldsV1 := schemaobjectmeta.DetachFieldsV1(u.Object)
+	objectMeta, foundObjectMeta, metaUnknownFields, err := schemaobjectmeta.GetObjectMetaWithOptions(withoutFieldsV1, schemaobjectmeta.ObjectMetaOptions{
 		DropMalformedFields:     v.dropInvalidMetadata,
 		ReturnUnknownFieldPaths: v.returnUnknownFieldPaths,
 	})
@@ -1462,6 +1463,7 @@ func (v *unstructuredSchemaCoercer) apply(u *unstructured.Unstructured) (unknown
 		if err := schemaobjectmeta.SetObjectMeta(u.Object, objectMeta); err != nil {
 			return nil, err
 		}
+		schemaobjectmeta.AttachFieldsV1(u.Object, fieldsV1)
 	}
 
 	return unknownFieldPaths, nil
