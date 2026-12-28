@@ -171,10 +171,13 @@ type lazyVersion struct {
 	info atomic.Pointer[versionInfo]
 
 	// lock protects the fields below, and is held during the build.
-	lock      sync.Mutex
-	build     func() (*versionInfo, error)
-	destroyed bool
+	lock    sync.Mutex
+	build   func() (*versionInfo, error)
+	retired bool
 }
+
+// errVersionRetired tells that the CRD changed before the version was built.
+var errVersionRetired = errors.New("the serving info of the custom resource is retired")
 
 func (v *lazyVersion) get() (*versionInfo, error) {
 	if info := v.info.Load(); info != nil {
@@ -185,24 +188,29 @@ func (v *lazyVersion) get() (*versionInfo, error) {
 	if info := v.info.Load(); info != nil {
 		return info, nil
 	}
+	if v.retired {
+		return nil, errVersionRetired
+	}
 	info, err := v.build()
 	if err != nil {
 		return nil, err
-	}
-	if v.destroyed {
-		// A request that started before the CRD changed gets here late.
-		info.storage.CustomResource.DestroyFunc()
 	}
 	v.build = nil
 	v.info.Store(info)
 	return info, nil
 }
 
-// destroy stops the storage. It can be called more than once.
-func (v *lazyVersion) destroy() {
+// retire waits for a build that runs, and prevents a later one. A version that
+// is built continues to serve.
+func (v *lazyVersion) retire() {
 	v.lock.Lock()
 	defer v.lock.Unlock()
-	v.destroyed = true
+	v.retired = true
+}
+
+// destroy stops the storage. It can be called more than once.
+func (v *lazyVersion) destroy() {
+	v.retire()
 	if info := v.info.Load(); info != nil {
 		// destroy only the main storage. Those for the subresources share cacher and etcd clients.
 		info.storage.CustomResource.DestroyFunc()
@@ -343,7 +351,7 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	terminating := !crd.DeletionTimestamp.IsZero() || apiextensionshelpers.IsCRDConditionTrue(crd, apiextensionsv1.Terminating)
 
-	crdInfo, err := r.getOrCreateServingInfoFor(crd.UID, crd.Name)
+	crdInfo, versionInfo, err := r.getServedVersion(crd.UID, crd.Name, requestInfo.APIVersion)
 	if apierrors.IsNotFound(err) {
 		r.delegate.ServeHTTP(w, req)
 		return
@@ -356,18 +364,8 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		)
 		return
 	}
-	if !hasServedCRDVersion(crdInfo.spec, requestInfo.APIVersion) {
+	if versionInfo == nil {
 		r.delegate.ServeHTTP(w, req)
-		return
-	}
-
-	versionInfo, err := crdInfo.versions[requestInfo.APIVersion].get()
-	if err != nil {
-		utilruntime.HandleError(err)
-		responsewriters.ErrorNegotiated(
-			apierrors.NewInternalError(fmt.Errorf("error resolving resource")),
-			Codecs, schema.GroupVersion{Group: requestInfo.APIGroup, Version: requestInfo.APIVersion}, w, req,
-		)
 		return
 	}
 
@@ -619,6 +617,11 @@ func (r *crdHandler) removeDeadStorage() {
 
 // Wait up to a minute for requests to drain, then tear down storage
 func (r *crdHandler) tearDown(oldInfo *crdInfo) {
+	// The time to register starts after the last build.
+	for _, version := range oldInfo.versions {
+		version.retire()
+	}
+
 	requestsDrained := make(chan struct{})
 	go func() {
 		defer close(requestsDrained)
@@ -668,6 +671,26 @@ func (r *crdHandler) GetCustomResourceListerCollectionDeleter(crd *apiextensions
 		return nil, err
 	}
 	return version.storage.CustomResource, nil
+}
+
+// getServedVersion gets the CRD serving info and builds the given version of it.
+// The versionInfo is nil if the CRD does not serve the version.
+func (r *crdHandler) getServedVersion(uid types.UID, name, version string) (*crdInfo, *versionInfo, error) {
+	for retried := false; ; retried = true {
+		info, err := r.getOrCreateServingInfoFor(uid, name)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !hasServedCRDVersion(info.spec, version) {
+			return info, nil, nil
+		}
+		built, err := info.versions[version].get()
+		if errors.Is(err, errVersionRetired) && !retried {
+			// The CRD changed after the lookup, and the storage map has no retired info.
+			continue
+		}
+		return info, built, err
+	}
 }
 
 // getOrCreateServingInfoFor gets the CRD serving info for the given CRD UID if the key exists in the storage map.

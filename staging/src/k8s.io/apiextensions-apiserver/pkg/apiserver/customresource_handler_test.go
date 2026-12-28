@@ -1135,6 +1135,89 @@ func TestLazyVersion(t *testing.T) {
 	v.destroy()
 	expect("destroy without a request", 0, 0)
 	get(v, true)
-	get(v, false)
-	expect("a late request does not leave a storage behind", 2, 1)
+	expect("a late request does not build", 0, 0)
+
+	v = newVersion()
+	get(v, true)
+	first = get(v, false)
+	v.retire()
+	if second := get(v, false); second != first {
+		t.Error("a retired version that is built does not serve")
+	}
+	expect("retire", 2, 0)
+}
+
+func TestLazyVersionRetireWaitsForBuild(t *testing.T) {
+	started, finish, retired := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	v := &lazyVersion{build: func() (*versionInfo, error) {
+		close(started)
+		<-finish
+		return &versionInfo{}, nil
+	}}
+	result := make(chan error, 1)
+	go func() {
+		_, err := v.get()
+		result <- err
+	}()
+	<-started
+	go func() {
+		v.retire()
+		close(retired)
+	}()
+	select {
+	case <-retired:
+		t.Error("retire did not wait for the build")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(finish)
+	if err := <-result; err != nil {
+		t.Errorf("the request that builds gets an error: %v", err)
+	}
+	<-retired
+}
+
+func TestGetServedVersionAfterChange(t *testing.T) {
+	const uid = types.UID("uid")
+	servingInfo := func(built *versionInfo) *crdInfo {
+		return &crdInfo{
+			spec: &apiextensionsv1.CustomResourceDefinitionSpec{
+				Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{Name: "v1", Served: true}},
+			},
+			versions: map[string]*lazyVersion{"v1": {build: func() (*versionInfo, error) { return built, nil }}},
+		}
+	}
+	oldVersion, newVersion := &versionInfo{}, &versionInfo{}
+	oldInfo, newInfo := servingInfo(oldVersion), servingInfo(newVersion)
+	r := &crdHandler{}
+	r.customStorage.Store(crdStorageMap{uid: oldInfo})
+
+	// The lock stops the request between the lookup and the build.
+	oldInfo.versions["v1"].lock.Lock()
+	type result struct {
+		info  *crdInfo
+		built *versionInfo
+		err   error
+	}
+	results := make(chan result, 1)
+	go func() {
+		info, built, err := r.getServedVersion(uid, "name", "v1")
+		results <- result{info, built, err}
+	}()
+	time.Sleep(50 * time.Millisecond)
+	r.customStorage.Store(crdStorageMap{uid: newInfo})
+	oldInfo.versions["v1"].retired = true
+	oldInfo.versions["v1"].lock.Unlock()
+
+	if got := <-results; got.err != nil || got.info != newInfo || got.built != newVersion {
+		t.Errorf("the request does not use the new serving info: %+v", got)
+	}
+
+	if _, built, err := r.getServedVersion(uid, "name", "v2"); built != nil || err != nil {
+		t.Errorf("a version that is not served: %v, %v", built, err)
+	}
+
+	newInfo.versions["v1"] = &lazyVersion{retired: true}
+	if _, _, err := r.getServedVersion(uid, "name", "v1"); !errors.Is(err, errVersionRetired) {
+		t.Errorf("unexpected error: %v", err)
+	}
 }
