@@ -17,7 +17,6 @@ limitations under the License.
 package openapiv3
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -36,6 +35,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/kube-openapi/pkg/cached"
+	"k8s.io/kube-openapi/pkg/compressed"
 	"k8s.io/kube-openapi/pkg/handler3"
 
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
@@ -57,10 +57,10 @@ type Controller struct {
 
 	openAPIV3Service *handler3.OpenAPIService
 
-	// serialized specs per version and per CRD name. A parsed spec takes several
-	// times the memory.
+	// serialized specs per version and per CRD name, compressed. A parsed spec
+	// takes far more memory.
 	lock             sync.Mutex
-	specsByGVandName map[schema.GroupVersion]map[string][]byte
+	specsByGVandName map[schema.GroupVersion]map[string]compressed.Document
 	// builtByName maps the name of a CRD to the UID and generation that its
 	// specs were built from.
 	builtByName map[string]string
@@ -75,7 +75,7 @@ func NewController(crdInformer informers.CustomResourceDefinitionInformer) *Cont
 			workqueue.DefaultTypedControllerRateLimiter[string](),
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "crd_openapi_v3_controller"},
 		),
-		specsByGVandName: map[schema.GroupVersion]map[string][]byte{},
+		specsByGVandName: map[schema.GroupVersion]map[string]compressed.Document{},
 		builtByName:      map[string]string{},
 	}
 
@@ -193,20 +193,40 @@ func (c *Controller) updateGroupVersion(gv schema.GroupVersion) error {
 		return nil
 	}
 
-	specs := make([][]byte, 0, len(c.specsByGVandName[gv]))
+	specs := make([]compressed.Document, 0, len(c.specsByGVandName[gv]))
 	for _, name := range slices.Sorted(maps.Keys(c.specsByGVandName[gv])) {
 		specs = append(specs, c.specsByGVandName[gv][name])
 	}
 
 	// Merge on the first request: at startup this is called for each CRD.
-	c.openAPIV3Service.UpdateGroupVersionJSONLazy(groupVersionToOpenAPIV3Path(gv), cached.Once(cached.Func(func() ([]byte, string, error) {
-		merged, err := builder.MergeSerializedSpecsV3(specs...)
+	c.openAPIV3Service.UpdateGroupVersionDocumentLazy(groupVersionToOpenAPIV3Path(gv), cached.Once(cached.Func(func() (compressed.Document, string, error) {
+		merged, err := mergeSpecs(specs)
 		return merged, uuid.New().String(), err
 	})))
 	return nil
 }
 
-func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition, name, versionName string, v3 []byte) error {
+func mergeSpecs(specs []compressed.Document) (compressed.Document, error) {
+	if len(specs) == 1 {
+		// Most group versions have one CRD. Do not hold its spec twice.
+		return specs[0], nil
+	}
+	serialized := make([][]byte, 0, len(specs))
+	for _, spec := range specs {
+		data, err := spec.Bytes()
+		if err != nil {
+			return compressed.Document{}, err
+		}
+		serialized = append(serialized, data)
+	}
+	merged, err := builder.MergeSerializedSpecsV3(serialized...)
+	if err != nil {
+		return compressed.Document{}, err
+	}
+	return compressed.New(merged), nil
+}
+
+func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition, name, versionName string, v3 compressed.Document) error {
 	gv := schema.GroupVersion{
 		Group:   crd.Spec.Group,
 		Version: versionName,
@@ -216,12 +236,12 @@ func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition
 	reason := "update"
 	if !ok {
 		reason = "add"
-		c.specsByGVandName[gv] = map[string][]byte{}
+		c.specsByGVandName[gv] = map[string]compressed.Document{}
 	}
 
 	oldSpec, ok := c.specsByGVandName[gv][name]
 	if ok {
-		if bytes.Equal(oldSpec, v3) {
+		if oldSpec.SHA512() == v3.SHA512() {
 			// no changes to CRD
 			return nil
 		}
@@ -265,7 +285,7 @@ func (c *Controller) buildV3Spec(crd *apiextensionsv1.CustomResourceDefinition, 
 		return err
 	}
 
-	c.updateCRDSpec(crd, name, versionName, serialized)
+	c.updateCRDSpec(crd, name, versionName, compressed.New(serialized))
 	return nil
 }
 

@@ -32,6 +32,7 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/kube-openapi/pkg/aggregator"
 	"k8s.io/kube-openapi/pkg/cached"
+	"k8s.io/kube-openapi/pkg/compressed"
 	"k8s.io/kube-openapi/pkg/handler"
 	"k8s.io/kube-openapi/pkg/validation/spec"
 
@@ -64,13 +65,13 @@ type Controller struct {
 
 // specCache holds the merged version spec for a CRD as well as the CRD object.
 // The spec is created lazily from the CRD object on request. It is kept in its
-// serialized form, which takes a fraction of the memory of a spec.Swagger.
+// serialized form, compressed: a spec.Swagger takes far more memory.
 // The mergedVersionSpec is only created on instantiation and is never
 // changed. crdCache is a cached.Replaceable and updates are thread
 // safe. Thus, no lock is needed to protect this struct.
 type specCache struct {
 	crdCache          cached.LastSuccess[*apiextensionsv1.CustomResourceDefinition]
-	mergedVersionSpec cached.Value[[]byte]
+	mergedVersionSpec cached.Value[compressed.Document]
 }
 
 func (s *specCache) update(crd *apiextensionsv1.CustomResourceDefinition) {
@@ -81,10 +82,10 @@ func createSpecCache(crd *apiextensionsv1.CustomResourceDefinition, staticSpecSo
 	s := specCache{}
 	s.update(crd)
 
-	s.mergedVersionSpec = cached.Transform[*apiextensionsv1.CustomResourceDefinition](func(crd *apiextensionsv1.CustomResourceDefinition, etag string, err error) ([]byte, string, error) {
+	s.mergedVersionSpec = cached.Transform[*apiextensionsv1.CustomResourceDefinition](func(crd *apiextensionsv1.CustomResourceDefinition, etag string, err error) (compressed.Document, string, error) {
 		if err != nil {
 			// This should never happen, but return the err if it does.
-			return nil, "", err
+			return compressed.Document{}, "", err
 		}
 		mergeSpec := &spec.Swagger{}
 		for _, v := range crd.Spec.Versions {
@@ -97,20 +98,23 @@ func createSpecCache(crd *apiextensionsv1.CustomResourceDefinition, staticSpecSo
 			// Defaults must be pruned here for CRDs to cleanly merge with the static
 			// spec that already has defaults pruned
 			if err != nil {
-				return nil, "", err
+				return compressed.Document{}, "", err
 			}
 			s.Definitions = handler.PruneDefaults(s.Definitions)
 			mergeSpec, err = builder.MergeSpecs(mergeSpec, s)
 			if err != nil {
-				return nil, "", err
+				return compressed.Document{}, "", err
 			}
 		}
 		staticSpec, _, err := staticSpecSource.Get()
 		if err != nil {
-			return nil, "", fmt.Errorf("failed to get base spec: %w", err)
+			return compressed.Document{}, "", fmt.Errorf("failed to get base spec: %w", err)
 		}
 		serialized, err := builder.SerializeSpec(staticSpec, mergeSpec)
-		return serialized, generateCRDHash(crd), err
+		if err != nil {
+			return compressed.Document{}, "", err
+		}
+		return compressed.New(serialized), generateCRDHash(crd), nil
 	}, &s.crdCache)
 	return &s
 }
@@ -255,32 +259,36 @@ func (c *Controller) sync(name string) error {
 
 // updateSpecLocked updates the cached spec graph.
 func (c *Controller) updateSpecLocked() {
-	specList := make([]cached.Value[[]byte], 0, len(c.specsByName))
+	specList := make([]cached.Value[compressed.Document], 0, len(c.specsByName))
 	for crd := range c.specsByName {
 		specList = append(specList, c.specsByName[crd].mergedVersionSpec)
 	}
 
-	cache := cached.MergeList(func(results []cached.Result[[]byte]) ([]byte, string, error) {
+	cache := cached.MergeList(func(results []cached.Result[compressed.Document]) (compressed.Document, string, error) {
 		localCRDSpec := make([][]byte, 0, len(results))
 		for k := range results {
 			if results[k].Err == nil {
-				localCRDSpec = append(localCRDSpec, results[k].Value)
+				serialized, err := results[k].Value.Bytes()
+				if err != nil {
+					return compressed.Document{}, "", fmt.Errorf("failed to read a spec: %w", err)
+				}
+				localCRDSpec = append(localCRDSpec, serialized)
 			}
 		}
 		staticSpec, _, err := c.staticSpecSource.Get()
 		if err != nil {
-			return nil, "", fmt.Errorf("failed to get base spec: %w", err)
+			return compressed.Document{}, "", fmt.Errorf("failed to get base spec: %w", err)
 		}
 		mergedSpec, err := builder.MergeSerializedSpecs(staticSpec, localCRDSpec...)
 		if err != nil {
-			return nil, "", fmt.Errorf("failed to merge specs: %v", err)
+			return compressed.Document{}, "", fmt.Errorf("failed to merge specs: %v", err)
 		}
 		// A UUID is returned for the etag because we will only
 		// create a new merger when a CRD has changed. The service
 		// hashes the content for the etag that it gives to clients.
-		return mergedSpec, uuid.New().String(), nil
+		return compressed.New(mergedSpec), uuid.New().String(), nil
 	}, specList)
-	c.openAPIService.UpdateJSONLazy(cache)
+	c.openAPIService.UpdateDocumentLazy(cache)
 }
 
 func (c *Controller) addCustomResourceDefinition(obj interface{}) {
