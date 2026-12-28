@@ -30,11 +30,7 @@ import (
 // A schema of a CustomResourceDefinition repeats large parts, for example the
 // fields of a pod, and its versions are mostly the same.
 func Equal(roots ...interface{}) {
-	s := sharer{
-		seed:    maphash.MakeSeed(),
-		strings: map[string]string{},
-		values:  map[key][]reflect.Value{},
-	}
+	s := newSharer()
 	for _, root := range roots {
 		if v := reflect.ValueOf(root); !v.IsNil() {
 			s.visit(v.Elem())
@@ -51,6 +47,14 @@ type sharer struct {
 	seed    maphash.Seed
 	strings map[string]string
 	values  map[key][]reflect.Value
+}
+
+func newSharer() *sharer {
+	return &sharer{
+		seed:    maphash.MakeSeed(),
+		strings: map[string]string{},
+		values:  map[key][]reflect.Value{},
+	}
 }
 
 // visit shares everything below v and returns a hash of v. Equal values have
@@ -80,18 +84,18 @@ func (s *sharer) visit(v reflect.Value) uint64 {
 	case reflect.Struct:
 		hash := uint64(1)
 		for i := range v.NumField() {
-			hash = mix(hash, s.visit(v.Field(i)))
+			hash = s.mix(hash, s.visit(v.Field(i)))
 		}
 		return hash
 	case reflect.Pointer:
-		return s.share(v, mix(1, s.visit(v.Elem())))
+		return s.share(v, s.mix(1, s.visit(v.Elem())))
 	case reflect.Slice:
 		if v.Type().Elem().Kind() == reflect.Uint8 {
 			return s.share(v, maphash.Bytes(s.seed, v.Bytes()))
 		}
 		hash := uint64(v.Len())
 		for i := range v.Len() {
-			hash = mix(hash, s.visit(v.Index(i)))
+			hash = s.mix(hash, s.visit(v.Index(i)))
 		}
 		return s.share(v, hash)
 	case reflect.Map:
@@ -101,13 +105,46 @@ func (s *sharer) visit(v reflect.Value) uint64 {
 			name.SetIterKey(entries)
 			value.SetIterValue(entries)
 			// The order of a map is random, so the sum must not depend on it.
-			hash += mix(s.visit(name), s.visit(value))
+			hash += s.mix(s.visit(name), s.visit(value))
 			v.SetMapIndex(name, value)
 		}
 		return s.share(v, hash)
+	case reflect.Interface:
+		return s.literal(v.Interface())
 	default:
-		// An interface holds a small literal, such as a default. The comparison covers it.
 		return 1
+	}
+}
+
+// literal returns a hash of a JSON value, such as a default. Without it, a
+// schema with many different defaults compares each of them with all others.
+func (s *sharer) literal(value interface{}) uint64 {
+	switch value := value.(type) {
+	case string:
+		return maphash.String(s.seed, value)
+	case bool:
+		if value {
+			return 2
+		}
+		return 1
+	case int64:
+		return uint64(value)
+	case float64:
+		return math.Float64bits(value)
+	case []interface{}:
+		hash := uint64(len(value))
+		for _, item := range value {
+			hash = s.mix(hash, s.literal(item))
+		}
+		return hash
+	case map[string]interface{}:
+		hash := uint64(len(value))
+		for name, item := range value {
+			hash += s.mix(maphash.String(s.seed, name), s.literal(item))
+		}
+		return hash
+	default:
+		return 0
 	}
 }
 
@@ -127,6 +164,7 @@ func (s *sharer) share(v reflect.Value, hash uint64) uint64 {
 	return hash
 }
 
-func mix(hash, next uint64) uint64 {
-	return (hash ^ next) * 0x9e3779b97f4a7c15 >> 1
+// mix depends on the seed, so nobody can write a schema whose parts all have the same hash.
+func (s *sharer) mix(hash, next uint64) uint64 {
+	return maphash.Comparable(s.seed, [2]uint64{hash, next})
 }
