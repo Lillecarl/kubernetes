@@ -164,6 +164,11 @@ type crdInfo struct {
 	waitGroup *utilwaitgroup.SafeWaitGroup
 }
 
+// scaleScheme returns the scheme of the scale subresource, which all CRDs share.
+var scaleScheme = sync.OnceValue(func() *runtime.Scheme {
+	return scale.NewScaleConverter().Scheme()
+})
+
 // crdStorageMap goes from customresourcedefinition to its storage
 type crdStorageMap map[types.UID]*crdInfo
 
@@ -1005,7 +1010,6 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 		// override scale subresource values
 		// shallow copy
 		scaleScope := *requestScopes[v.Name]
-		scaleConverter := scale.NewScaleConverter()
 		scaleScope.Subresource = "scale"
 		opts := []serializer.CodecFactoryOptionsMutator{
 			serializer.WithStreamingCollectionEncodingToJSON(),
@@ -1014,7 +1018,7 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 		if utilfeature.DefaultFeatureGate.Enabled(features.CBORServingAndStorage) {
 			opts = append(opts, serializer.WithSerializer(cbor.NewSerializerInfo))
 		}
-		scaleScope.Serializer = serializer.NewCodecFactory(scaleConverter.Scheme(), opts...)
+		scaleScope.Serializer = serializer.NewCodecFactory(scaleScheme(), opts...)
 		scaleScope.Kind = autoscalingv1.SchemeGroupVersion.WithKind("Scale")
 		scaleScope.Namer = handlers.ContextBasedNaming{
 			Namer:         meta.NewAccessor(),
