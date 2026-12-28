@@ -1,0 +1,132 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package share reduces the memory of schemas that repeat themselves.
+package share
+
+import (
+	"hash/maphash"
+	"math"
+	"reflect"
+)
+
+// Equal replaces equal maps, slices, strings and pointer targets below each root
+// with one of them. The roots are pointers, and share with each other. Nothing
+// may modify them afterwards; a deep copy shares nothing.
+//
+// A schema of a CustomResourceDefinition repeats large parts, for example the
+// fields of a pod, and its versions are mostly the same.
+func Equal(roots ...interface{}) {
+	s := sharer{
+		seed:    maphash.MakeSeed(),
+		strings: map[string]string{},
+		values:  map[key][]reflect.Value{},
+	}
+	for _, root := range roots {
+		if v := reflect.ValueOf(root); !v.IsNil() {
+			s.visit(v.Elem())
+		}
+	}
+}
+
+type key struct {
+	typ  reflect.Type
+	hash uint64
+}
+
+type sharer struct {
+	seed    maphash.Seed
+	strings map[string]string
+	values  map[key][]reflect.Value
+}
+
+// visit shares everything below v and returns a hash of v. Equal values have
+// equal hashes. Children come first, so a comparison of two values stops at
+// the children that they share.
+func (s *sharer) visit(v reflect.Value) uint64 {
+	if !v.CanSet() || v.IsZero() {
+		return 0
+	}
+	switch v.Kind() {
+	case reflect.String:
+		text := v.String()
+		if known, ok := s.strings[text]; ok {
+			v.SetString(known)
+		} else {
+			s.strings[text] = text
+		}
+		return maphash.String(s.seed, text)
+	case reflect.Bool:
+		return 1
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return uint64(v.Int())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return v.Uint()
+	case reflect.Float32, reflect.Float64:
+		return math.Float64bits(v.Float())
+	case reflect.Struct:
+		hash := uint64(1)
+		for i := range v.NumField() {
+			hash = mix(hash, s.visit(v.Field(i)))
+		}
+		return hash
+	case reflect.Pointer:
+		return s.share(v, mix(1, s.visit(v.Elem())))
+	case reflect.Slice:
+		if v.Type().Elem().Kind() == reflect.Uint8 {
+			return s.share(v, maphash.Bytes(s.seed, v.Bytes()))
+		}
+		hash := uint64(v.Len())
+		for i := range v.Len() {
+			hash = mix(hash, s.visit(v.Index(i)))
+		}
+		return s.share(v, hash)
+	case reflect.Map:
+		hash := uint64(v.Len())
+		name, value := reflect.New(v.Type().Key()).Elem(), reflect.New(v.Type().Elem()).Elem()
+		for entries := v.MapRange(); entries.Next(); {
+			name.SetIterKey(entries)
+			value.SetIterValue(entries)
+			// The order of a map is random, so the sum must not depend on it.
+			hash += mix(s.visit(name), s.visit(value))
+			v.SetMapIndex(name, value)
+		}
+		return s.share(v, hash)
+	default:
+		// An interface holds a small literal, such as a default. The comparison covers it.
+		return 1
+	}
+}
+
+// share sets v to the first value that is equal to it.
+func (s *sharer) share(v reflect.Value, hash uint64) uint64 {
+	k := key{v.Type(), hash}
+	for _, known := range s.values[k] {
+		if reflect.DeepEqual(known.Interface(), v.Interface()) {
+			v.Set(known)
+			return hash
+		}
+	}
+	// v itself is a field that can change; keep what it holds now.
+	held := reflect.New(v.Type()).Elem()
+	held.Set(v)
+	s.values[k] = append(s.values[k], held)
+	return hash
+}
+
+func mix(hash, next uint64) uint64 {
+	return (hash ^ next) * 0x9e3779b97f4a7c15 >> 1
+}

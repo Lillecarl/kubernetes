@@ -23,10 +23,12 @@ import (
 	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
 
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/share"
 	crdtable "k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/tableconvertor"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/registry/generic"
 	genericregistry "k8s.io/apiserver/pkg/registry/generic/registry"
 	"k8s.io/apiserver/pkg/registry/rest"
@@ -58,11 +60,41 @@ func NewREST(scheme *runtime.Scheme, optsGetter generic.RESTOptionsGetter) (*RES
 
 		TableConvertor: crdtable.New(),
 	}
-	options := &generic.StoreOptions{RESTOptions: optsGetter, AttrFunc: GetAttrs}
+	options := &generic.StoreOptions{RESTOptions: sharingRESTOptionsGetter{optsGetter}, AttrFunc: GetAttrs}
 	if err := store.CompleteWithOptions(options); err != nil {
 		return nil, err
 	}
 	return &REST{store}, nil
+}
+
+// sharingRESTOptionsGetter makes the storage, and its watch cache, hold the equal
+// parts of the schemas in a CustomResourceDefinition only once.
+type sharingRESTOptionsGetter struct {
+	generic.RESTOptionsGetter
+}
+
+func (g sharingRESTOptionsGetter) GetRESTOptions(resource schema.GroupResource, example runtime.Object) (generic.RESTOptions, error) {
+	options, err := g.RESTOptionsGetter.GetRESTOptions(resource, example)
+	if err != nil {
+		return options, err
+	}
+	// The configuration can belong to more than one resource.
+	config := *options.StorageConfig
+	config.Codec = sharingCodec{config.Codec}
+	options.StorageConfig = &config
+	return options, nil
+}
+
+type sharingCodec struct {
+	runtime.Codec
+}
+
+func (c sharingCodec) Decode(data []byte, defaults *schema.GroupVersionKind, into runtime.Object) (runtime.Object, *schema.GroupVersionKind, error) {
+	obj, gvk, err := c.Codec.Decode(data, defaults, into)
+	if crd, ok := obj.(*apiextensions.CustomResourceDefinition); ok && err == nil {
+		share.Equal(&crd.Spec)
+	}
+	return obj, gvk, err
 }
 
 // Implement ShortNamesProvider

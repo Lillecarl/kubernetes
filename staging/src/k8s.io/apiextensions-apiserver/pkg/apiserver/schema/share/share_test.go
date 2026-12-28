@@ -1,0 +1,157 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package share
+
+import (
+	"fmt"
+	"math/rand"
+	"reflect"
+	"testing"
+
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
+	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	"k8s.io/utils/ptr"
+)
+
+type props = apiextensionsv1.JSONSchemaProps
+
+func address(m map[string]props) uintptr {
+	return reflect.ValueOf(m).Pointer()
+}
+
+func pod(image string) props {
+	return props{Type: "object", Properties: map[string]props{
+		"name": {Type: "string", MaxLength: ptr.To[int64](63)},
+		"containers": {Type: "array", Items: &apiextensionsv1.JSONSchemaPropsOrArray{Schema: &props{
+			Type:       "object",
+			Properties: map[string]props{"image": {Type: "string", Description: image}},
+		}}},
+	}}
+}
+
+func TestEqualSharesWhatIsEqual(t *testing.T) {
+	first, second, other := pod("an image"), pod("an image"), pod("another image")
+	Equal(&first, &second, &other)
+
+	if address(first.Properties) != address(second.Properties) {
+		t.Error("equal properties are not shared")
+	}
+	if address(first.Properties) == address(other.Properties) {
+		t.Error("different properties are shared")
+	}
+	if first.Properties["name"].MaxLength != other.Properties["name"].MaxLength {
+		t.Error("equal pointer targets are not shared")
+	}
+	for _, test := range []struct {
+		got  props
+		want props
+	}{{first, pod("an image")}, {second, pod("an image")}, {other, pod("another image")}} {
+		if !reflect.DeepEqual(test.got, test.want) {
+			t.Errorf("expected %v, got %v", test.want, test.got)
+		}
+	}
+}
+
+// Every field takes part in the comparison, also one that the hash ignores.
+func TestEqualComparesEveryField(t *testing.T) {
+	kind := reflect.TypeFor[apiextensions.JSONSchemaProps]()
+	object := apiextensions.JSON(map[string]interface{}{"a": "b"})
+	values := []reflect.Value{
+		reflect.ValueOf("text"), reflect.ValueOf(true), reflect.ValueOf(ptr.To(true)), reflect.ValueOf(ptr.To("text")),
+		reflect.ValueOf(ptr.To[int64](1)), reflect.ValueOf(ptr.To(1.5)), reflect.ValueOf(&object),
+		reflect.ValueOf([]string{"a"}), reflect.ValueOf([]apiextensions.JSON{object}),
+		reflect.ValueOf([]apiextensions.JSONSchemaProps{{Type: "string"}}),
+		reflect.ValueOf(map[string]apiextensions.JSONSchemaProps{"a": {}}),
+	}
+	for i := range kind.NumField() {
+		changed := reflect.New(kind)
+		field := changed.Elem().Field(i)
+		for _, value := range values {
+			if value.CanConvert(field.Type()) && value.Kind() == field.Kind() {
+				field.Set(value.Convert(field.Type()))
+			}
+		}
+		if field.IsZero() {
+			if field.Kind() != reflect.Pointer && field.Kind() != reflect.Map && field.Kind() != reflect.Slice {
+				t.Errorf("no value for field %s", kind.Field(i).Name)
+				continue
+			}
+			switch field.Kind() {
+			case reflect.Pointer:
+				field.Set(reflect.New(field.Type().Elem()))
+			case reflect.Map:
+				field.Set(reflect.MakeMap(field.Type()))
+			case reflect.Slice:
+				field.Set(reflect.MakeSlice(field.Type(), 0, 0))
+			}
+		}
+		empty := &apiextensions.JSONSchemaProps{Not: &apiextensions.JSONSchemaProps{}}
+		filled := &apiextensions.JSONSchemaProps{Not: changed.Interface().(*apiextensions.JSONSchemaProps)}
+		want := filled.DeepCopy()
+		Equal(empty, filled)
+		if empty.Not == filled.Not {
+			t.Errorf("a difference in %s is lost", kind.Field(i).Name)
+		}
+		if !reflect.DeepEqual(filled, want) {
+			t.Errorf("%s: expected %v, got %v", kind.Field(i).Name, want, filled)
+		}
+	}
+}
+
+func random(r *rand.Rand, depth int) props {
+	p := props{Type: "object", Description: fmt.Sprint("text ", r.Intn(3)), Nullable: r.Intn(4) == 0}
+	if depth == 0 {
+		return p
+	}
+	p.Properties = map[string]props{}
+	for i := range r.Intn(4) {
+		p.Properties[fmt.Sprint("field", i)] = random(r, depth-1)
+	}
+	switch r.Intn(4) {
+	case 0:
+		p.Items = &apiextensionsv1.JSONSchemaPropsOrArray{Schema: ptr.To(random(r, depth-1))}
+	case 1:
+		p.AnyOf = []props{random(r, depth-1), random(r, depth-1)}
+	case 2:
+		p.Default = &apiextensionsv1.JSON{Raw: []byte(fmt.Sprint(r.Intn(3)))}
+	}
+	return p
+}
+
+func TestEqualKeepsTheContent(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	for range 200 {
+		schema := random(r, 5)
+		want := schema.DeepCopy()
+		Equal(&schema)
+		if !reflect.DeepEqual(&schema, want) {
+			t.Fatalf("expected %v, got %v", want, schema)
+		}
+	}
+}
+
+func BenchmarkEqual(b *testing.B) {
+	r := rand.New(rand.NewSource(1))
+	schema := random(r, 9)
+	b.ReportAllocs()
+	for range b.N {
+		b.StopTimer()
+		copied := schema.DeepCopy()
+		b.StartTimer()
+		Equal(copied)
+	}
+}

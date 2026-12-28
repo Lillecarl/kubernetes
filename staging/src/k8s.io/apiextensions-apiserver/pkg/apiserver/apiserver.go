@@ -28,6 +28,7 @@ import (
 	externalinformers "k8s.io/apiextensions-api/pkg/client/informers/externalversions"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/install"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/share"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	"k8s.io/apiextensions-apiserver/pkg/controller/apiapproval"
 	"k8s.io/apiextensions-apiserver/pkg/controller/establish"
@@ -169,7 +170,7 @@ func (c completedConfig) New(delegationTarget genericapiserver.DelegationTarget)
 		// we need to be able to move forward
 		return nil, fmt.Errorf("failed to create clientset: %v", err)
 	}
-	s.Informers = externalinformers.NewSharedInformerFactory(crdClient, 5*time.Minute)
+	s.Informers = externalinformers.NewSharedInformerFactoryWithOptions(crdClient, 5*time.Minute, externalinformers.WithTransform(shareSchemas))
 
 	delegateHandler := delegationTarget.UnprotectedHandler()
 	if delegateHandler == nil {
@@ -284,4 +285,12 @@ func DefaultAPIResourceConfigSource() *serverstorage.ResourceConfig {
 	)
 
 	return ret
+}
+
+// shareSchemas transforms an object of an informer before other code can see it.
+func shareSchemas(obj interface{}) (interface{}, error) {
+	if crd, ok := obj.(*v1.CustomResourceDefinition); ok {
+		share.Equal(&crd.Spec)
+	}
+	return obj, nil
 }
