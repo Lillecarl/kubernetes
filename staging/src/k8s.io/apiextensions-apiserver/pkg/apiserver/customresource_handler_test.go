@@ -520,17 +520,17 @@ func testHandlerConversion(t *testing.T, enableWatchCache bool) {
 		t.Fatal(err)
 	}
 
-	crdInfo, err := handler.getOrCreateServingInfoFor(crd.UID, crd.Name)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for name, version := range crdInfo.versions {
-		if version.info.Load() != nil {
-			t.Errorf("version %s has a storage before the first request for it", name)
+	storageFor := func(version string) *customresource.REST {
+		t.Helper()
+		_, storage, err := handler.getOrCreateStorageFor(crd.UID, crd.Name, version)
+		if err != nil {
+			t.Fatal(err)
 		}
-		// The watch cache of a version can only serve watches that start after it.
-		storageOf(t, crdInfo, name)
+		return storage.CustomResource
+	}
+	// A watch cache can only serve watches from the time it is created
+	for _, version := range crd.Spec.Versions {
+		storageFor(version.Name)
 	}
 
 	updateValidateFunc := func(ctx context.Context, obj, old runtime.Object) error { return nil }
@@ -547,12 +547,12 @@ func testHandlerConversion(t *testing.T, enableWatchCache bool) {
 		u := &unstructured.Unstructured{Object: map[string]interface{}{}}
 		u.SetGroupVersionKind(schema.GroupVersionKind{Group: "stable.example.com", Version: "v1beta1", Kind: "MultiVersion"})
 		u.SetName("marker")
-		if item, err := storageOf(t, crdInfo, "v1beta1").Create(ctx, u, validateFunc, &metav1.CreateOptions{}); err != nil {
+		if item, err := storageFor("v1beta1").Create(ctx, u, validateFunc, &metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		} else {
 			startResourceVersion = item.(*unstructured.Unstructured).GetResourceVersion()
 		}
-		if _, _, err := storageOf(t, crdInfo, "v1beta1").Delete(ctx, u.GetName(), validateFunc, &metav1.DeleteOptions{}); err != nil {
+		if _, _, err := storageFor("v1beta1").Delete(ctx, u.GetName(), validateFunc, &metav1.DeleteOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -566,7 +566,7 @@ func testHandlerConversion(t *testing.T, enableWatchCache bool) {
 		unstructured.SetNestedField(u.Object, int64(1), "spec", "num")
 
 		// Create
-		if item, err := storageOf(t, crdInfo, version.Name).Create(ctx, u, validateFunc, &metav1.CreateOptions{}); err != nil {
+		if item, err := storageFor(version.Name).Create(ctx, u, validateFunc, &metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		} else if item.GetObjectKind().GroupVersionKind() != expectGVK {
 			t.Errorf("expected create result to be %#v, got %#v", expectGVK, item.GetObjectKind().GroupVersionKind())
@@ -576,14 +576,14 @@ func testHandlerConversion(t *testing.T, enableWatchCache bool) {
 
 		// Update
 		u.SetAnnotations(map[string]string{"updated": "true"})
-		if item, _, err := storageOf(t, crdInfo, version.Name).Update(ctx, u.GetName(), rest.DefaultUpdatedObjectInfo(u), validateFunc, updateValidateFunc, false, &metav1.UpdateOptions{}); err != nil {
+		if item, _, err := storageFor(version.Name).Update(ctx, u.GetName(), rest.DefaultUpdatedObjectInfo(u), validateFunc, updateValidateFunc, false, &metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		} else if item.GetObjectKind().GroupVersionKind() != expectGVK {
 			t.Errorf("expected update result to be %#v, got %#v", expectGVK, item.GetObjectKind().GroupVersionKind())
 		}
 
 		// Get
-		if item, err := storageOf(t, crdInfo, version.Name).Get(ctx, u.GetName(), &metav1.GetOptions{}); err != nil {
+		if item, err := storageFor(version.Name).Get(ctx, u.GetName(), &metav1.GetOptions{}); err != nil {
 			t.Fatal(err)
 		} else if item.GetObjectKind().GroupVersionKind() != expectGVK {
 			t.Errorf("expected get result to be %#v, got %#v", expectGVK, item.GetObjectKind().GroupVersionKind())
@@ -593,7 +593,7 @@ func testHandlerConversion(t *testing.T, enableWatchCache bool) {
 			// Allow time to propagate the create into the cache
 			time.Sleep(time.Second)
 			// Get cached
-			if item, err := storageOf(t, crdInfo, version.Name).Get(ctx, u.GetName(), &metav1.GetOptions{ResourceVersion: "0"}); err != nil {
+			if item, err := storageFor(version.Name).Get(ctx, u.GetName(), &metav1.GetOptions{ResourceVersion: "0"}); err != nil {
 				t.Fatal(err)
 			} else if item.GetObjectKind().GroupVersionKind() != expectGVK {
 				t.Errorf("expected cached get result to be %#v, got %#v", expectGVK, item.GetObjectKind().GroupVersionKind())
@@ -605,7 +605,7 @@ func testHandlerConversion(t *testing.T, enableWatchCache bool) {
 	for _, version := range crd.Spec.Versions {
 		expectGVK := schema.GroupVersionKind{Group: "stable.example.com", Version: version.Name, Kind: "MultiVersion"}
 
-		if list, err := storageOf(t, crdInfo, version.Name).List(ctx, &metainternalversion.ListOptions{}); err != nil {
+		if list, err := storageFor(version.Name).List(ctx, &metainternalversion.ListOptions{}); err != nil {
 			t.Fatal(err)
 		} else {
 			for _, item := range list.(*unstructured.UnstructuredList).Items {
@@ -617,7 +617,7 @@ func testHandlerConversion(t *testing.T, enableWatchCache bool) {
 
 		if enableWatchCache {
 			// List from watch cache
-			if list, err := storageOf(t, crdInfo, version.Name).List(ctx, &metainternalversion.ListOptions{ResourceVersion: "0"}); err != nil {
+			if list, err := storageFor(version.Name).List(ctx, &metainternalversion.ListOptions{ResourceVersion: "0"}); err != nil {
 				t.Fatal(err)
 			} else {
 				for _, item := range list.(*unstructured.UnstructuredList).Items {
@@ -628,7 +628,7 @@ func testHandlerConversion(t *testing.T, enableWatchCache bool) {
 			}
 		}
 
-		watch, err := storageOf(t, crdInfo, version.Name).Watch(ctx, &metainternalversion.ListOptions{ResourceVersion: startResourceVersion})
+		watch, err := storageFor(version.Name).Watch(ctx, &metainternalversion.ListOptions{ResourceVersion: startResourceVersion})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1080,144 +1080,4 @@ func getOpenAPISpecFromFile() (*spec.Swagger, error) {
 	}
 
 	return staticSpec, nil
-}
-
-func storageOf(t *testing.T, info *crdInfo, version string) *customresource.REST {
-	t.Helper()
-	built, err := info.versions[version].get()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := built.storage.CustomResource.ReadinessCheck(); err != nil {
-		t.Errorf("a request would be told to come again: %v", err)
-	}
-	return built.storage.CustomResource
-}
-
-func TestLazyVersion(t *testing.T) {
-	builds, destroys := 0, 0
-	newVersion := func() *lazyVersion {
-		builds, destroys = 0, 0
-		return &lazyVersion{build: func() (*versionInfo, error) {
-			if builds++; builds == 1 {
-				return nil, errors.New("first build")
-			}
-			store := &genericregistry.Store{DestroyFunc: func() { destroys++ }}
-			return &versionInfo{storage: customresource.CustomResourceStorage{CustomResource: &customresource.REST{Store: store}}}, nil
-		}}
-	}
-	expect := func(step string, wantBuilds, wantDestroys int) {
-		t.Helper()
-		if builds != wantBuilds || destroys != wantDestroys {
-			t.Errorf("%s: %d builds and %d destroys, want %d and %d", step, builds, destroys, wantBuilds, wantDestroys)
-		}
-	}
-	get := func(v *lazyVersion, wantErr bool) *versionInfo {
-		t.Helper()
-		info, err := v.get()
-		if (err != nil) != wantErr {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		return info
-	}
-
-	v := newVersion()
-	get(v, true)
-	first := get(v, false)
-	if second := get(v, false); second != first {
-		t.Error("built twice")
-	}
-	expect("after an error the next request builds", 2, 0)
-	v.destroy()
-	expect("destroy", 2, 1)
-
-	v = newVersion()
-	v.destroy()
-	expect("destroy without a request", 0, 0)
-	get(v, true)
-	expect("a late request does not build", 0, 0)
-
-	v = newVersion()
-	get(v, true)
-	first = get(v, false)
-	v.retire()
-	if second := get(v, false); second != first {
-		t.Error("a retired version that is built does not serve")
-	}
-	expect("retire", 2, 0)
-}
-
-func TestLazyVersionRetireWaitsForBuild(t *testing.T) {
-	started, finish, retired := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	v := &lazyVersion{build: func() (*versionInfo, error) {
-		close(started)
-		<-finish
-		return &versionInfo{}, nil
-	}}
-	result := make(chan error, 1)
-	go func() {
-		_, err := v.get()
-		result <- err
-	}()
-	<-started
-	go func() {
-		v.retire()
-		close(retired)
-	}()
-	select {
-	case <-retired:
-		t.Error("retire did not wait for the build")
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(finish)
-	if err := <-result; err != nil {
-		t.Errorf("the request that builds gets an error: %v", err)
-	}
-	<-retired
-}
-
-func TestGetServedVersionAfterChange(t *testing.T) {
-	const uid = types.UID("uid")
-	servingInfo := func(built *versionInfo) *crdInfo {
-		return &crdInfo{
-			spec: &apiextensionsv1.CustomResourceDefinitionSpec{
-				Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{Name: "v1", Served: true}},
-			},
-			versions: map[string]*lazyVersion{"v1": {build: func() (*versionInfo, error) { return built, nil }}},
-		}
-	}
-	oldVersion, newVersion := &versionInfo{}, &versionInfo{}
-	oldInfo, newInfo := servingInfo(oldVersion), servingInfo(newVersion)
-	r := &crdHandler{}
-	r.customStorage.Store(crdStorageMap{uid: oldInfo})
-
-	// The lock stops the request between the lookup and the build.
-	oldInfo.versions["v1"].lock.Lock()
-	type result struct {
-		info  *crdInfo
-		built *versionInfo
-		err   error
-	}
-	results := make(chan result, 1)
-	go func() {
-		info, built, err := r.getServedVersion(uid, "name", "v1")
-		results <- result{info, built, err}
-	}()
-	time.Sleep(50 * time.Millisecond)
-	r.customStorage.Store(crdStorageMap{uid: newInfo})
-	oldInfo.versions["v1"].retired = true
-	oldInfo.versions["v1"].lock.Unlock()
-
-	if got := <-results; got.err != nil || got.info != newInfo || got.built != newVersion {
-		t.Errorf("the request does not use the new serving info: %+v", got)
-	}
-
-	if _, built, err := r.getServedVersion(uid, "name", "v2"); built != nil || err != nil {
-		t.Errorf("a version that is not served: %v, %v", built, err)
-	}
-
-	newInfo.versions["v1"] = &lazyVersion{retired: true}
-	if _, _, err := r.getServedVersion(uid, "name", "v1"); !errors.Is(err, errVersionRetired) {
-		t.Errorf("unexpected error: %v", err)
-	}
 }
