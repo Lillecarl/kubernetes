@@ -464,6 +464,8 @@ func addEmbeddedProperties(s *spec.Schema, opts Options) {
 		s.SetProperty("metadata", *spec.RefSchema(refForOpenAPIVersion(objectMetaSchemaRef, opts.V2)).WithDescription(swaggerPartialObjectMetadataDescriptions["metadata"]))
 
 		req := sets.NewString(s.Required...)
+		// The list belongs to the CustomResourceDefinition, which others read.
+		s.Required = slices.Clone(s.Required)
 		if !req.Has("kind") {
 			s.Required = append(s.Required, "kind")
 		}
