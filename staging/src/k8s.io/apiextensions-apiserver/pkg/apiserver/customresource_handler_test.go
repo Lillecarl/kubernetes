@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +51,7 @@ import (
 	serializerjson "k8s.io/apimachinery/pkg/runtime/serializer/json"
 	"k8s.io/apimachinery/pkg/runtime/serializer/protobuf"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"k8s.io/apiserver/pkg/endpoints/discovery"
@@ -464,6 +466,90 @@ func TestHandlerConversionWithWatchCache(t *testing.T) {
 
 func TestHandlerConversionWithoutWatchCache(t *testing.T) {
 	testHandlerConversion(t, false)
+}
+
+func TestHandlerBuildsTypeConverterForWrites(t *testing.T) {
+	server, storageConfig := etcd3testing.NewUnsecuredEtcd3TestClientServer(t)
+	defer server.Terminate(t)
+
+	crd := multiVersionFixture.DeepCopy()
+	crd.Status.Conditions = []apiextensionsv1.CustomResourceDefinitionCondition{
+		{Type: apiextensionsv1.NamesAccepted, Status: apiextensionsv1.ConditionTrue},
+		{Type: apiextensionsv1.Established, Status: apiextensionsv1.ConditionTrue},
+	}
+	crdInformer := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).Apiextensions().V1().CustomResourceDefinitions()
+	if err := crdInformer.Informer().GetStore().Add(crd); err != nil {
+		t.Fatal(err)
+	}
+	etcdOptions := options.NewEtcdOptions(storageConfig)
+	etcdOptions.StorageConfig.Codec = unstructured.UnstructuredJSONScheme
+	resource := schema.GroupResource{Group: crd.Spec.Group, Resource: crd.Spec.Names.Plural}
+	handler, err := NewCustomResourceDefinitionHandler(
+		&versionDiscoveryHandler{}, &groupDiscoveryHandler{},
+		crdInformer,
+		http.NotFoundHandler(),
+		generic.RESTOptions{
+			StorageConfig:         etcdOptions.StorageConfig.ForResource(resource),
+			Decorator:             generic.UndecoratedStorage,
+			ResourcePrefix:        crd.Spec.Group + "/" + crd.Spec.Names.Plural,
+			CountMetricPollPeriod: time.Minute,
+		},
+		dummyAdmissionImpl{},
+		&establish.EstablishingController{},
+		dummyServiceResolverImpl{},
+		func(r webhook.AuthenticationInfoResolver) webhook.AuthenticationInfoResolver { return r },
+		1,
+		dummyAuthorizerImpl{},
+		time.Minute, time.Minute, nil, 3*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := handler.getOrCreateServingInfoFor(crd.UID, crd.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	builds := 0
+	info.typeConverter = newLazyTypeConverter(func() (managedfields.TypeConverter, error) {
+		builds++
+		return nil, errors.New("broken schema")
+	})
+
+	path := "/apis/" + crd.Spec.Group + "/v1beta1/" + crd.Spec.Names.Plural
+	object := `{"apiVersion": "stable.example.com/v1beta1", "kind": "MultiVersion", "metadata": {"name": "a"}}`
+	for _, test := range []struct {
+		method, verb, name, body string
+		status, builds           int
+	}{
+		{http.MethodGet, "list", "", "", http.StatusOK, 0},
+		{http.MethodGet, "get", "a", "", http.StatusNotFound, 0},
+		{http.MethodDelete, "delete", "a", "", http.StatusNotFound, 0},
+		{http.MethodPost, "create", "", object, http.StatusInternalServerError, 1},
+		{http.MethodPut, "update", "a", object, http.StatusInternalServerError, 1},
+		{http.MethodPatch, "patch", "a", "{}", http.StatusInternalServerError, 1},
+		{http.MethodGet, "list", "", "", http.StatusOK, 1},
+	} {
+		url := path
+		if test.name != "" {
+			url += "/" + test.name
+		}
+		req := httptest.NewRequest(test.method, url, strings.NewReader(test.body))
+		req.Header.Set("Content-Type", "application/json")
+		if test.method == http.MethodPatch {
+			req.Header.Set("Content-Type", string(types.MergePatchType))
+		}
+		req = req.WithContext(apirequest.WithRequestInfo(apirequest.NewContext(), &apirequest.RequestInfo{
+			IsResourceRequest: true, Path: url, Verb: test.verb, APIPrefix: "apis", APIGroup: crd.Spec.Group,
+			APIVersion: "v1beta1", Resource: crd.Spec.Names.Plural, Name: test.name,
+		}))
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		if recorder.Code != test.status {
+			t.Errorf("%s: expected status %d, got %d: %s", test.verb, test.status, recorder.Code, recorder.Body)
+		}
+		if builds != test.builds {
+			t.Errorf("%s: expected %d builds, got %d", test.verb, test.builds, builds)
+		}
+	}
 }
 
 func testHandlerConversion(t *testing.T, enableWatchCache bool) {
