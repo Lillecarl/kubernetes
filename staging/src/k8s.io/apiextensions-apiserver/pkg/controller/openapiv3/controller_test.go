@@ -118,6 +118,41 @@ func TestSyncBuildsOncePerGeneration(t *testing.T) {
 	expect("established again", "widget-third")
 }
 
+func TestSyncRemovesVersions(t *testing.T) {
+	e := newTestEnv(t)
+	widgets := func(generation int64, served map[string]bool) *apiextensionsv1.CustomResourceDefinition {
+		crd := newWidgets("uid", generation, "text")
+		version := crd.Spec.Versions[0]
+		crd.Spec.Versions = nil
+		for _, name := range []string{"v1", "v2"} {
+			if isServed, exists := served[name]; exists {
+				v := *version.DeepCopy()
+				v.Name, v.Served, v.Storage = name, isServed, name == "v1"
+				crd.Spec.Versions = append(crd.Spec.Versions, v)
+			}
+		}
+		return crd
+	}
+	for i, tc := range []struct {
+		name   string
+		served map[string]bool
+		want   bool
+	}{
+		{"served", map[string]bool{"v1": true, "v2": true}, true},
+		{"not served", map[string]bool{"v1": true, "v2": false}, false},
+		{"served again", map[string]bool{"v1": true, "v2": true}, true},
+		{"removed", map[string]bool{"v1": true}, false},
+	} {
+		e.set(t, widgets(int64(i+1), tc.served))
+		if e.published("/openapi/v3/apis/example.com/v1") == "" {
+			t.Errorf("%s: v1 is not published", tc.name)
+		}
+		if got := e.published("/openapi/v3/apis/example.com/v2") != ""; got != tc.want {
+			t.Errorf("%s: v2 published: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func BenchmarkResync(b *testing.B) {
 	env := newTestEnv(b)
 	crd := newWidgets("uid1", 1, "a widget")

@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -168,7 +169,15 @@ func (c *Controller) sync(name string) error {
 
 func (c *Controller) deleteCRD(name string) {
 	delete(c.builtByName, name)
+	c.deleteSpecs(name, nil)
+}
+
+// deleteSpecs removes the specs of the CRD, except those of the served versions.
+func (c *Controller) deleteSpecs(name string, served sets.Set[string]) {
 	for gv, crdListForGV := range c.specsByGVandName {
+		if served.Has(gv.Version) {
+			continue
+		}
 		_, needOpenAPIUpdate := crdListForGV[name]
 		if needOpenAPIUpdate {
 			delete(crdListForGV, name)
@@ -235,14 +244,17 @@ func (c *Controller) buildV3Specs(crd *apiextensionsv1.CustomResourceDefinition)
 	if c.builtByName[crd.Name] == built {
 		return
 	}
+	served := sets.New[string]()
 	for _, v := range crd.Spec.Versions {
 		if !v.Served {
 			continue
 		}
+		served.Insert(v.Name)
 		if err := c.buildV3Spec(crd, crd.Name, v.Name); err != nil {
 			built = ""
 		}
 	}
+	c.deleteSpecs(crd.Name, served)
 	c.builtByName[crd.Name] = built
 }
 
