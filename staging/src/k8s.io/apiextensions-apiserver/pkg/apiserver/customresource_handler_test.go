@@ -504,6 +504,7 @@ func TestHandlerBuildsTypeConverterForWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(handler.destroy)
 	info, err := handler.getOrCreateServingInfoFor(crd.UID, crd.Name)
 	if err != nil {
 		t.Fatal(err)
