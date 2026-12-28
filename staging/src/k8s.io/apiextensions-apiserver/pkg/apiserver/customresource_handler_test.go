@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -44,6 +45,7 @@ import (
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/conversion"
 	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
+	apiservervalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	"k8s.io/apiextensions-apiserver/pkg/controller/establish"
 	metainternalversion "k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -53,7 +55,9 @@ import (
 	serializerjson "k8s.io/apimachinery/pkg/runtime/serializer/json"
 	"k8s.io/apimachinery/pkg/runtime/serializer/protobuf"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/apiserver/pkg/admission"
+	"k8s.io/apiserver/pkg/audit"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"k8s.io/apiserver/pkg/endpoints/discovery"
 	apirequest "k8s.io/apiserver/pkg/endpoints/request"
@@ -489,6 +493,251 @@ func TestHandlerConversionWithWatchCache(t *testing.T) {
 
 func TestHandlerConversionWithoutWatchCache(t *testing.T) {
 	testHandlerConversion(t, false)
+}
+
+// newWriteTestHandler returns a handler with one CRD, whose versions have the
+// schema, and a function that sends a request to it.
+func newWriteTestHandler(t *testing.T, properties map[string]apiextensionsv1.JSONSchemaProps) (*crdHandler, *crdInfo, func(verb, name, subresource, body string) *httptest.ResponseRecorder) {
+	server, storageConfig := etcd3testing.NewUnsecuredEtcd3TestClientServer(t)
+	t.Cleanup(func() { server.Terminate(t) })
+
+	crd := multiVersionFixture.DeepCopy()
+	for i := range crd.Spec.Versions {
+		crd.Spec.Versions[i].Schema.OpenAPIV3Schema.Properties = properties
+	}
+	crd.Status.Conditions = []apiextensionsv1.CustomResourceDefinitionCondition{
+		{Type: apiextensionsv1.NamesAccepted, Status: apiextensionsv1.ConditionTrue},
+		{Type: apiextensionsv1.Established, Status: apiextensionsv1.ConditionTrue},
+	}
+	crdInformer := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).Apiextensions().V1().CustomResourceDefinitions()
+	if err := crdInformer.Informer().GetStore().Add(crd); err != nil {
+		t.Fatal(err)
+	}
+	etcdOptions := options.NewEtcdOptions(storageConfig)
+	etcdOptions.StorageConfig.Codec = unstructured.UnstructuredJSONScheme
+	resource := schema.GroupResource{Group: crd.Spec.Group, Resource: crd.Spec.Names.Plural}
+	handler, err := NewCustomResourceDefinitionHandler(
+		&versionDiscoveryHandler{}, &groupDiscoveryHandler{},
+		crdInformer,
+		http.NotFoundHandler(),
+		generic.RESTOptions{
+			StorageConfig:         etcdOptions.StorageConfig.ForResource(resource),
+			Decorator:             generic.UndecoratedStorage,
+			ResourcePrefix:        crd.Spec.Group + "/" + crd.Spec.Names.Plural,
+			CountMetricPollPeriod: time.Minute,
+		},
+		dummyAdmissionImpl{},
+		&establish.EstablishingController{},
+		dummyServiceResolverImpl{},
+		func(r webhook.AuthenticationInfoResolver) webhook.AuthenticationInfoResolver { return r },
+		1,
+		dummyAuthorizerImpl{},
+		time.Minute, time.Minute, nil, 3*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(handler.destroy)
+	info, err := handler.getOrCreateServingInfoFor(crd.UID, crd.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	methods := map[string]string{
+		"get": http.MethodGet, "list": http.MethodGet, "delete": http.MethodDelete,
+		"create": http.MethodPost, "update": http.MethodPut, "patch": http.MethodPatch, "apply": http.MethodPatch,
+	}
+	send := func(verb, name, subresource, body string) *httptest.ResponseRecorder {
+		url := strings.TrimSuffix("/apis/"+crd.Spec.Group+"/v1beta1/"+crd.Spec.Names.Plural+"/"+name, "/")
+		if subresource != "" {
+			url += "/" + subresource
+		}
+		req := httptest.NewRequest(methods[verb], url, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		switch verb {
+		case "patch":
+			req.Header.Set("Content-Type", string(types.MergePatchType))
+		case "apply":
+			req.Header.Set("Content-Type", string(types.ApplyYAMLPatchType))
+			req.URL.RawQuery = "fieldManager=test"
+			verb = "patch"
+		}
+		req = req.WithContext(apirequest.WithRequestInfo(audit.WithAuditContext(apirequest.NewContext()), &apirequest.RequestInfo{
+			IsResourceRequest: true, Path: url, Verb: verb, APIPrefix: "apis", APIGroup: crd.Spec.Group,
+			APIVersion: "v1beta1", Resource: crd.Spec.Names.Plural, Name: name, Subresource: subresource,
+		}))
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		return recorder
+	}
+	return handler, info, send
+}
+
+const writeTestObject = `{"apiVersion": "stable.example.com/v1beta1", "kind": "MultiVersion", "metadata": {"name": "a"}, "rows": [{"name": "b"}]}`
+
+func TestHandlerBuildsTypeConverterAtFirstWrite(t *testing.T) {
+	name, list := "name", "map"
+	handler, _, send := newWriteTestHandler(t, map[string]apiextensionsv1.JSONSchemaProps{
+		"rows": {Type: "array", XListType: &list, XListMapKeys: []string{name}, Items: &apiextensionsv1.JSONSchemaPropsOrArray{
+			Schema: &apiextensionsv1.JSONSchemaProps{Type: "object", Required: []string{name}, Properties: map[string]apiextensionsv1.JSONSchemaProps{name: {Type: "string"}}},
+		}},
+	})
+	if recorder := send("list", "", "", ""); recorder.Code != http.StatusOK {
+		t.Fatalf("list: %d: %s", recorder.Code, recorder.Body)
+	}
+	if recorder := send("get", "a", "", ""); recorder.Code != http.StatusNotFound {
+		t.Fatalf("get: %d: %s", recorder.Code, recorder.Body)
+	}
+
+	// Without a static spec, the converter deduces the types, and a list has one owner.
+	// So the fields of an item show that the converter is built after this line.
+	swagger, err := getOpenAPISpecFromFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler.staticOpenAPISpec = map[string]*spec.Schema{}
+	for name, definition := range swagger.Definitions {
+		handler.staticOpenAPISpec[name] = &definition
+	}
+	recorder := send("create", "", "", writeTestObject)
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("create: %d: %s", recorder.Code, recorder.Body)
+	}
+	if !strings.Contains(recorder.Body.String(), `"k:{\"name\":\"b\"}"`) {
+		t.Errorf("the managed fields do not follow the schema: %s", recorder.Body)
+	}
+}
+
+func TestHandlerRefusesWritesWithoutTypeConverter(t *testing.T) {
+	_, info, send := newWriteTestHandler(t, nil)
+	createForDelete(t, send)
+	info.typeConverter = func() (managedfields.TypeConverter, error) { return nil, errors.New("broken schema") }
+	testHandlerRefusesWrites(t, send)
+}
+
+func TestHandlerRefusesWritesWithoutValidator(t *testing.T) {
+	_, info, send := newWriteTestHandler(t, map[string]apiextensionsv1.JSONSchemaProps{"status": {Type: "object"}})
+	createForDelete(t, send)
+	working := info.statusValidators["v1beta1"]
+	broken := func() (apiservervalidation.SchemaValidator, error) { return nil, errors.New("broken schema") }
+	info.validators["v1beta1"], info.statusValidators["v1beta1"] = broken, broken
+	testHandlerRefusesWrites(t, send)
+
+	// A write of the status needs only the validator of the status.
+	info.statusValidators["v1beta1"] = working
+	if recorder := send("update", "a", "status", writeTestObject); recorder.Code != http.StatusNotFound {
+		t.Errorf("expected status 404, got %d: %s", recorder.Code, recorder.Body)
+	}
+}
+
+// createForDelete stores the object that testHandlerRefusesWrites deletes.
+func createForDelete(t *testing.T, send func(verb, name, subresource, body string) *httptest.ResponseRecorder) {
+	t.Helper()
+	if recorder := send("create", "", "", strings.Replace(writeTestObject, `"a"`, `"stored"`, 1)); recorder.Code != http.StatusCreated {
+		t.Fatalf("create: %d: %s", recorder.Code, recorder.Body)
+	}
+}
+
+func TestHandlerValidates(t *testing.T) {
+	properties := map[string]apiextensionsv1.JSONSchemaProps{
+		"num":    {Type: "string"},
+		"status": {Type: "object", Properties: map[string]apiextensionsv1.JSONSchemaProps{"count": {Type: "string"}}},
+	}
+	_, _, send := newWriteTestHandler(t, properties)
+	if recorder := send("list", "", "", ""); recorder.Code != http.StatusOK {
+		t.Fatalf("list: %d: %s", recorder.Code, recorder.Body)
+	}
+	// Only validators that are built after this line want integers.
+	properties["num"] = apiextensionsv1.JSONSchemaProps{Type: "integer"}
+	properties["status"].Properties["count"] = apiextensionsv1.JSONSchemaProps{Type: "integer"}
+	object := strings.Replace(writeTestObject, `"rows": [{"name": "b"}]`, `"num": %, "status": {"count": %}`, 1)
+	with := func(num, count string) string {
+		return strings.Replace(strings.Replace(object, "%", num, 1), "%", count, 1)
+	}
+	for _, test := range []struct {
+		verb, name, subresource, body string
+		status                        int
+		message                       string
+	}{
+		{"create", "", "", with(`"a"`, "1"), http.StatusUnprocessableEntity, "num: Invalid value"},
+		{"create", "", "", with("1", "1"), http.StatusCreated, ""},
+		{"patch", "a", "", `{"num": "a"}`, http.StatusUnprocessableEntity, "num: Invalid value"},
+		{"patch", "a", "status", `{"status": {"count": "a"}}`, http.StatusUnprocessableEntity, "status.count: Invalid value"},
+		{"patch", "a", "status", `{"status": {"count": 2}}`, http.StatusOK, ""},
+	} {
+		recorder := send(test.verb, test.name, test.subresource, test.body)
+		if recorder.Code != test.status || !strings.Contains(recorder.Body.String(), test.message) {
+			t.Errorf("%s %s %s: expected status %d and %q, got %d: %s", test.verb, test.subresource, test.body, test.status, test.message, recorder.Code, recorder.Body)
+		}
+	}
+}
+
+func testHandlerRefusesWrites(t *testing.T, send func(verb, name, subresource, body string) *httptest.ResponseRecorder) {
+	t.Helper()
+	for _, test := range []struct {
+		verb, name, subresource, body string
+		status                        int
+	}{
+		{"list", "", "", "", http.StatusOK},
+		{"get", "a", "", "", http.StatusNotFound},
+		{"delete", "stored", "", "", http.StatusOK},
+		{"create", "", "", writeTestObject, http.StatusInternalServerError},
+		{"update", "a", "", writeTestObject, http.StatusInternalServerError},
+		{"patch", "a", "", "{}", http.StatusInternalServerError},
+		{"apply", "a", "", writeTestObject, http.StatusInternalServerError},
+		{"update", "a", "status", writeTestObject, http.StatusInternalServerError},
+		{"update", "a", "unknown", writeTestObject, http.StatusNotFound},
+	} {
+		if recorder := send(test.verb, test.name, test.subresource, test.body); recorder.Code != test.status {
+			t.Errorf("%s %s: expected status %d, got %d: %s", test.verb, test.subresource, test.status, recorder.Code, recorder.Body)
+		}
+	}
+	if recorder := send("list", "", "", ""); !strings.Contains(recorder.Body.String(), `"items":[]`) {
+		t.Errorf("an object is stored: %s", recorder.Body)
+	}
+}
+
+// The builds read the CRD of the informer, and controllers read it too.
+func TestBuildTypeConverterDoesNotChangeCRD(t *testing.T) {
+	swagger, err := getOpenAPISpecFromFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	static := map[string]*spec.Schema{}
+	for name, definition := range swagger.Definitions {
+		static[name] = &definition
+	}
+	// An embedded resource gets two more required fields, and here the list has space for them.
+	required := append(make([]string, 0, 3), "a")
+	crd := multiVersionFixture.DeepCopy()
+	crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties = map[string]apiextensionsv1.JSONSchemaProps{
+		"embedded": {Type: "object", XEmbeddedResource: true, Required: required, Properties: map[string]apiextensionsv1.JSONSchemaProps{"a": {Type: "string"}}},
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if _, err := buildTypeConverter(static, crd); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if spare := required[:3]; spare[1] != "" || spare[2] != "" {
+		t.Errorf("a build wrote into the CRD: %v", spare)
+	}
+}
+
+func TestHandlerConcurrentFirstWrites(t *testing.T) {
+	_, _, send := newWriteTestHandler(t, nil)
+	var wg sync.WaitGroup
+	for i := range 10 {
+		wg.Go(func() {
+			object := strings.Replace(writeTestObject, `"a"`, `"a`+strconv.Itoa(i)+`"`, 1)
+			if recorder := send("create", "", "", object); recorder.Code != http.StatusCreated {
+				t.Errorf("create: %d: %s", recorder.Code, recorder.Body)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func testHandlerConversion(t *testing.T, enableWatchCache bool) {
