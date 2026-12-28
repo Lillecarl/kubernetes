@@ -18,6 +18,7 @@ package share
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"reflect"
 	"testing"
@@ -166,6 +167,29 @@ func TestEqualHashesLiterals(t *testing.T) {
 				t.Errorf("expected %d hashes, got %d", count, len(s.values))
 			}
 		})
+	}
+}
+
+// Defaults that differ only in the type of a value, or in nil and empty.
+func TestEqualHashesTypes(t *testing.T) {
+	bits := int64(math.Float64bits(0.5))
+	literals := []interface{}{
+		"", "a", false, true, int64(0), int64(1), int64(2), float64(1), 0.5, bits,
+		[]interface{}{}, []interface{}{nil}, map[string]interface{}{}, map[string]interface{}{"a": nil},
+	}
+	s, seen := newSharer(), map[uint64]interface{}{}
+	seen[s.literal(nil)] = nil
+	for _, literal := range literals {
+		hash := s.literal(literal)
+		if other, ok := seen[hash]; ok {
+			t.Errorf("%T %v and %T %v have the same hash", literal, literal, other, other)
+		}
+		seen[hash] = literal
+	}
+
+	missing, empty := apiextensions.JSONSchemaProps{Type: "string"}, apiextensions.JSONSchemaProps{Type: "string", Enum: []apiextensions.JSON{}}
+	if s.visit(reflect.ValueOf(&missing).Elem()) == s.visit(reflect.ValueOf(&empty).Elem()) {
+		t.Error("nil and an empty list have the same hash")
 	}
 }
 
