@@ -92,6 +92,7 @@ func BenchmarkPublish(b *testing.B) {
 		b.StopTimer()
 		used = inUse() - before
 		runtime.KeepAlive(c)
+		c.queue.ShutDown()
 		b.StartTimer()
 	}
 	b.ReportMetric(used, "MB-in-use")
