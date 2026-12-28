@@ -46,8 +46,11 @@ func Default(x interface{}, s *structuralschema.Structural) {
 				x[k] = runtime.DeepCopyJSONValue(prop.Default.Object)
 			}
 		}
+		// Declared inside the loop, prop would be allocated for every field.
+		var prop structuralschema.Structural
+		var ok bool
 		for k := range x {
-			if prop, found := s.Properties[k]; found {
+			if prop, ok = s.Properties[k]; ok {
 				Default(x[k], &prop)
 			} else if s.AdditionalProperties != nil {
 				if isNonNullableNull(x[k], s.AdditionalProperties.Structural) {
