@@ -607,6 +607,36 @@ func TestHandlerRefusesWritesWithoutTypeConverter(t *testing.T) {
 	}
 }
 
+// The builds read the CRD of the informer, and controllers read it too.
+func TestBuildTypeConverterDoesNotChangeCRD(t *testing.T) {
+	swagger, err := getOpenAPISpecFromFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	static := map[string]*spec.Schema{}
+	for name, definition := range swagger.Definitions {
+		static[name] = &definition
+	}
+	// An embedded resource gets two more required fields, and here the list has space for them.
+	required := append(make([]string, 0, 3), "a")
+	crd := multiVersionFixture.DeepCopy()
+	crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties = map[string]apiextensionsv1.JSONSchemaProps{
+		"embedded": {Type: "object", XEmbeddedResource: true, Required: required, Properties: map[string]apiextensionsv1.JSONSchemaProps{"a": {Type: "string"}}},
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if _, err := buildTypeConverter(static, crd); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if spare := required[:3]; spare[1] != "" || spare[2] != "" {
+		t.Errorf("a build wrote into the CRD: %v", spare)
+	}
+}
+
 func TestHandlerConcurrentFirstWrites(t *testing.T) {
 	_, _, send := newWriteTestHandler(t, nil)
 	var wg sync.WaitGroup
