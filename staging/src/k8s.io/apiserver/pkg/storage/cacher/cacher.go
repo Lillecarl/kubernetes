@@ -1278,13 +1278,10 @@ func (c *Cacher) dispatchEvents() {
 	}
 	for {
 		select {
-		case received, ok := <-c.incoming:
+		case event, ok := <-c.incoming:
 			if !ok {
 				return
 			}
-			// The history of the watch cache has the received event, and other
-			// watchers read it there. Copy it before its timeline changes.
-			event := *received
 			// Don't dispatch bookmarks coming from the storage layer.
 			// They can be very frequent (even to the level of subseconds)
 			// to allow efficient watch resumption on kube-apiserver restarts,
@@ -1296,8 +1293,7 @@ func (c *Cacher) dispatchEvents() {
 			// of a bookmark event or regular Add/Update/Delete operation by
 			// checking if resourceVersion here has changed.
 			if event.Type != watch.Bookmark {
-				event.timeline.MarkAt(metrics.PointDispatchStarted, c.clock.Now())
-				c.dispatchEvent(&event)
+				c.dispatchEvent(event)
 				metrics.EventsCounter.WithLabelValues(c.groupResource.Group, c.groupResource.Resource).Inc()
 			}
 			lastProcessedResourceVersion = event.ResourceVersion
@@ -1350,7 +1346,9 @@ func setCachingObjects(event *watchCacheEvent, versioner storage.Versioner) {
 	}
 }
 
+// dispatchEvent must not change the event, which is also in the history of the watch cache.
 func (c *Cacher) dispatchEvent(event *watchCacheEvent) {
+	started := c.clock.Now()
 	c.startDispatching(event)
 	defer c.finishDispatching()
 	// Watchers stopped after startDispatching will be delayed to finishDispatching,
@@ -1367,6 +1365,7 @@ func (c *Cacher) dispatchEvent(event *watchCacheEvent) {
 		}
 	} else {
 		event = c.prepareEventForDispatch(event)
+		event.timeline.MarkAt(metrics.PointDispatchStarted, started)
 
 		c.blockedWatchers = c.blockedWatchers[:0]
 		for _, watcher := range c.watchersBuffer {

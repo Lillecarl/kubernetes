@@ -2873,13 +2873,18 @@ func testCachingDeleteEvents(t *testing.T) {
 	verifyEvents(t, fooEventsWatcher, fooEvents, true)
 	verifyEvents(t, barEventsWatcher, barEvents, true)
 
-	// Other watchers read the events in the history, so dispatching must not change them.
+	// A resync of stalled watchers reads the events in the history, so dispatching must not change them.
 	cacher.watchCache.RLock()
 	defer cacher.watchCache.RUnlock()
 	history := cacher.watchCache.history
+	if history.endIndex == history.startIndex {
+		t.Error("no events in the history")
+	}
 	for i := history.startIndex; i < history.endIndex; i++ {
 		event := history.cache[i%history.capacity]
-		if !event.timeline[metrics.PointDispatchStarted].IsZero() {
+		_, object := event.Object.(*cachingObject)
+		_, prevObject := event.PrevObject.(*cachingObject)
+		if object || prevObject || !event.timeline[metrics.PointDispatchStarted].IsZero() || !event.timeline[metrics.PointWatcherEnqueued].IsZero() {
 			t.Errorf("dispatching changed the %v event at %d in the history", event.Type, event.ResourceVersion)
 		}
 	}
