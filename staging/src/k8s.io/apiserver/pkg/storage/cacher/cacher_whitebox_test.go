@@ -3593,6 +3593,30 @@ func TestForEachSelectionKey(t *testing.T) {
 	}
 }
 
+func TestDispatchMarksStart(t *testing.T) {
+	cacher, _, err := newTestCacher(&cachertesting.MockStorage{})
+	require.NoError(t, err)
+	defer cacher.Stop()
+
+	// Nothing processes the input of this watcher, so the test can read it.
+	w := newCacheWatcher(1, filterAny, func(bool) {}, storage.APIObjectVersioner{}, time.Now().Add(time.Minute), true,
+		schema.GroupResource{Resource: "pods"}, metrics.NewNoopWatcherMetricsObservers(), testingclock.NewFakeClock(time.Now()), "1", watchSelector{}, 0, nil)
+	cacher.Lock()
+	cacher.watchers.addWatcher(w)
+	cacher.Unlock()
+
+	pod := &examplev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pod", ResourceVersion: "1001"}}
+	require.NoError(t, cacher.watchCache.Add(pod))
+	select {
+	case input := <-w.input:
+		if input.event.timeline[metrics.PointDispatchStarted].IsZero() {
+			t.Error("the event does not say when its dispatch started")
+		}
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("no event")
+	}
+}
+
 func TestForgetWatcher(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)

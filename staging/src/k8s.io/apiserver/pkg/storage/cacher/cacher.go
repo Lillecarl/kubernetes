@@ -1457,9 +1457,9 @@ func (c *Cacher) startDispatchingBookmarkEventsLocked() {
 // startDispatching chooses watchers potentially interested in a given event
 // a marks dispatching as true.
 func (c *Cacher) startDispatching(event *watchCacheEvent) {
-	// It is safe to call triggerValuesThreadUnsafe here, because at this
-	// point only this thread can access this event (we create a separate
-	// watchCacheEvent for every dispatch).
+	// It is safe to call triggerValuesThreadUnsafe here: nobody changes an
+	// event of the history, and only the copy that prepareEventForDispatch
+	// makes later holds cachingObjects.
 	triggerValues, supported := c.triggerValuesThreadUnsafe(event)
 
 	c.Lock()
