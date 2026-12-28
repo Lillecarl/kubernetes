@@ -17,25 +17,17 @@ limitations under the License.
 package apiserver
 
 import (
-	"sync"
-
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/managedfields"
 	"sigs.k8s.io/structured-merge-diff/v7/typed"
 )
 
-type lazyTypeConverter struct {
-	build func() (managedfields.TypeConverter, error)
-}
-
-// newLazyTypeConverter returns a type converter that calls build once, on its
-// first use. If build fails, every conversion returns the error.
-func newLazyTypeConverter(build func() (managedfields.TypeConverter, error)) lazyTypeConverter {
-	return lazyTypeConverter{build: sync.OnceValues(build)}
-}
+// lazyTypeConverter is a type converter that is built at its first use. The
+// function builds it once, and returns the same result or error each time.
+type lazyTypeConverter func() (managedfields.TypeConverter, error)
 
 func (c lazyTypeConverter) ObjectToTyped(obj runtime.Object, opts ...typed.ValidationOptions) (*typed.TypedValue, error) {
-	converter, err := c.build()
+	converter, err := c()
 	if err != nil {
 		return nil, err
 	}
@@ -43,7 +35,7 @@ func (c lazyTypeConverter) ObjectToTyped(obj runtime.Object, opts ...typed.Valid
 }
 
 func (c lazyTypeConverter) TypedToObject(value *typed.TypedValue) (runtime.Object, error) {
-	converter, err := c.build()
+	converter, err := c()
 	if err != nil {
 		return nil, err
 	}

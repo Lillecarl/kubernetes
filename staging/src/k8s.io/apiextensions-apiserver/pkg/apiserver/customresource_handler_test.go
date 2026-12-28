@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -468,11 +469,16 @@ func TestHandlerConversionWithoutWatchCache(t *testing.T) {
 	testHandlerConversion(t, false)
 }
 
-func TestHandlerBuildsTypeConverterForWrites(t *testing.T) {
+// newWriteTestHandler returns a handler with one CRD, whose versions have the
+// schema, and a function that sends a request to it.
+func newWriteTestHandler(t *testing.T, properties map[string]apiextensionsv1.JSONSchemaProps) (*crdHandler, *crdInfo, func(verb, name, subresource, body string) *httptest.ResponseRecorder) {
 	server, storageConfig := etcd3testing.NewUnsecuredEtcd3TestClientServer(t)
-	defer server.Terminate(t)
+	t.Cleanup(func() { server.Terminate(t) })
 
 	crd := multiVersionFixture.DeepCopy()
+	for i := range crd.Spec.Versions {
+		crd.Spec.Versions[i].Schema.OpenAPIV3Schema.Properties = properties
+	}
 	crd.Status.Conditions = []apiextensionsv1.CustomResourceDefinitionCondition{
 		{Type: apiextensionsv1.NamesAccepted, Status: apiextensionsv1.ConditionTrue},
 		{Type: apiextensionsv1.Established, Status: apiextensionsv1.ConditionTrue},
@@ -509,48 +515,110 @@ func TestHandlerBuildsTypeConverterForWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	builds := 0
-	info.typeConverter = newLazyTypeConverter(func() (managedfields.TypeConverter, error) {
-		builds++
-		return nil, errors.New("broken schema")
-	})
 
-	path := "/apis/" + crd.Spec.Group + "/v1beta1/" + crd.Spec.Names.Plural
-	object := `{"apiVersion": "stable.example.com/v1beta1", "kind": "MultiVersion", "metadata": {"name": "a"}}`
-	for _, test := range []struct {
-		method, verb, name, body string
-		status, builds           int
-	}{
-		{http.MethodGet, "list", "", "", http.StatusOK, 0},
-		{http.MethodGet, "get", "a", "", http.StatusNotFound, 0},
-		{http.MethodDelete, "delete", "a", "", http.StatusNotFound, 0},
-		{http.MethodPost, "create", "", object, http.StatusInternalServerError, 1},
-		{http.MethodPut, "update", "a", object, http.StatusInternalServerError, 1},
-		{http.MethodPatch, "patch", "a", "{}", http.StatusInternalServerError, 1},
-		{http.MethodGet, "list", "", "", http.StatusOK, 1},
-	} {
-		url := path
-		if test.name != "" {
-			url += "/" + test.name
+	methods := map[string]string{
+		"get": http.MethodGet, "list": http.MethodGet, "delete": http.MethodDelete,
+		"create": http.MethodPost, "update": http.MethodPut, "patch": http.MethodPatch, "apply": http.MethodPatch,
+	}
+	send := func(verb, name, subresource, body string) *httptest.ResponseRecorder {
+		url := strings.TrimSuffix("/apis/"+crd.Spec.Group+"/v1beta1/"+crd.Spec.Names.Plural+"/"+name, "/")
+		if subresource != "" {
+			url += "/" + subresource
 		}
-		req := httptest.NewRequest(test.method, url, strings.NewReader(test.body))
+		req := httptest.NewRequest(methods[verb], url, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		if test.method == http.MethodPatch {
+		switch verb {
+		case "patch":
 			req.Header.Set("Content-Type", string(types.MergePatchType))
+		case "apply":
+			req.Header.Set("Content-Type", string(types.ApplyYAMLPatchType))
+			req.URL.RawQuery = "fieldManager=test"
+			verb = "patch"
 		}
 		req = req.WithContext(apirequest.WithRequestInfo(apirequest.NewContext(), &apirequest.RequestInfo{
-			IsResourceRequest: true, Path: url, Verb: test.verb, APIPrefix: "apis", APIGroup: crd.Spec.Group,
-			APIVersion: "v1beta1", Resource: crd.Spec.Names.Plural, Name: test.name,
+			IsResourceRequest: true, Path: url, Verb: verb, APIPrefix: "apis", APIGroup: crd.Spec.Group,
+			APIVersion: "v1beta1", Resource: crd.Spec.Names.Plural, Name: name, Subresource: subresource,
 		}))
 		recorder := httptest.NewRecorder()
 		handler.ServeHTTP(recorder, req)
-		if recorder.Code != test.status {
-			t.Errorf("%s: expected status %d, got %d: %s", test.verb, test.status, recorder.Code, recorder.Body)
-		}
-		if builds != test.builds {
-			t.Errorf("%s: expected %d builds, got %d", test.verb, test.builds, builds)
+		return recorder
+	}
+	return handler, info, send
+}
+
+const writeTestObject = `{"apiVersion": "stable.example.com/v1beta1", "kind": "MultiVersion", "metadata": {"name": "a"}, "rows": [{"name": "b"}]}`
+
+func TestHandlerBuildsTypeConverterAtFirstWrite(t *testing.T) {
+	name, list := "name", "map"
+	handler, _, send := newWriteTestHandler(t, map[string]apiextensionsv1.JSONSchemaProps{
+		"rows": {Type: "array", XListType: &list, XListMapKeys: []string{name}, Items: &apiextensionsv1.JSONSchemaPropsOrArray{
+			Schema: &apiextensionsv1.JSONSchemaProps{Type: "object", Required: []string{name}, Properties: map[string]apiextensionsv1.JSONSchemaProps{name: {Type: "string"}}},
+		}},
+	})
+	if recorder := send("list", "", "", ""); recorder.Code != http.StatusOK {
+		t.Fatalf("list: %d: %s", recorder.Code, recorder.Body)
+	}
+	if recorder := send("get", "a", "", ""); recorder.Code != http.StatusNotFound {
+		t.Fatalf("get: %d: %s", recorder.Code, recorder.Body)
+	}
+
+	// Without a static spec, the converter deduces the types, and a list has one owner.
+	// So the fields of an item show that the converter is built after this line.
+	swagger, err := getOpenAPISpecFromFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler.staticOpenAPISpec = map[string]*spec.Schema{}
+	for name, definition := range swagger.Definitions {
+		handler.staticOpenAPISpec[name] = &definition
+	}
+	recorder := send("create", "", "", writeTestObject)
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("create: %d: %s", recorder.Code, recorder.Body)
+	}
+	if !strings.Contains(recorder.Body.String(), `"k:{\"name\":\"b\"}"`) {
+		t.Errorf("the managed fields do not follow the schema: %s", recorder.Body)
+	}
+}
+
+func TestHandlerRefusesWritesWithoutTypeConverter(t *testing.T) {
+	_, info, send := newWriteTestHandler(t, nil)
+	info.typeConverter = func() (managedfields.TypeConverter, error) { return nil, errors.New("broken schema") }
+	for _, test := range []struct {
+		verb, name, subresource, body string
+		status                        int
+	}{
+		{"list", "", "", "", http.StatusOK},
+		{"get", "a", "", "", http.StatusNotFound},
+		{"delete", "a", "", "", http.StatusNotFound},
+		{"create", "", "", writeTestObject, http.StatusInternalServerError},
+		{"update", "a", "", writeTestObject, http.StatusInternalServerError},
+		{"patch", "a", "", "{}", http.StatusInternalServerError},
+		{"apply", "a", "", writeTestObject, http.StatusInternalServerError},
+		{"update", "a", "status", writeTestObject, http.StatusInternalServerError},
+		{"update", "a", "unknown", writeTestObject, http.StatusNotFound},
+	} {
+		if recorder := send(test.verb, test.name, test.subresource, test.body); recorder.Code != test.status {
+			t.Errorf("%s %s: expected status %d, got %d: %s", test.verb, test.subresource, test.status, recorder.Code, recorder.Body)
 		}
 	}
+	if recorder := send("list", "", "", ""); !strings.Contains(recorder.Body.String(), `"items":[]`) {
+		t.Errorf("an object is stored: %s", recorder.Body)
+	}
+}
+
+func TestHandlerConcurrentFirstWrites(t *testing.T) {
+	_, _, send := newWriteTestHandler(t, nil)
+	var wg sync.WaitGroup
+	for i := range 10 {
+		wg.Go(func() {
+			object := strings.Replace(writeTestObject, `"a"`, `"a`+strconv.Itoa(i)+`"`, 1)
+			if recorder := send("create", "", "", object); recorder.Code != http.StatusCreated {
+				t.Errorf("create: %d: %s", recorder.Code, recorder.Body)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func testHandlerConversion(t *testing.T, enableWatchCache bool) {

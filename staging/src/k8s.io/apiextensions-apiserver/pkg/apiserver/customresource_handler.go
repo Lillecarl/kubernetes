@@ -347,18 +347,6 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		)
 		return
 	}
-	switch requestInfo.Verb {
-	case "create", "update", "patch":
-		// The field manager only logs a failed conversion, and then stores the object.
-		if _, err := crdInfo.typeConverter.build(); err != nil {
-			utilruntime.HandleError(fmt.Errorf("error building the type converter of %s: %w", crd.Name, err))
-			responsewriters.ErrorNegotiated(
-				apierrors.NewInternalError(fmt.Errorf("error resolving resource")),
-				Codecs, schema.GroupVersion{Group: requestInfo.APIGroup, Version: requestInfo.APIVersion}, w, req,
-			)
-			return
-		}
-	}
 	switch {
 	case subresource == "status" && subresources != nil && subresources.Status != nil:
 		handlerFunc = r.serveStatus(w, req, requestInfo, crdInfo, terminating, supportedTypes)
@@ -374,11 +362,38 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if handlerFunc != nil {
+		switch requestInfo.Verb {
+		case "create", "update", "patch":
+			handlerFunc = withWriteParts(handlerFunc, crdInfo, requestInfo)
+		}
 		handlerFunc = metrics.InstrumentHandlerFunc(verb, requestInfo.APIGroup, requestInfo.APIVersion, resource, subresource, scope, metrics.APIServerComponent, deprecated, "", handlerFunc)
 		handler := genericfilters.WithWaitGroup(handlerFunc, longRunningFilter, crdInfo.waitGroup)
 		handler.ServeHTTP(w, req)
 		return
 	}
+}
+
+// withWriteParts builds what only writes use before it calls the handler. If
+// that fails, the write must not go on: the field manager only logs a failed
+// conversion, and then the object is stored with wrong managed fields.
+func withWriteParts(handler http.HandlerFunc, crdInfo *crdInfo, requestInfo *apirequest.RequestInfo) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if err := crdInfo.prepareWrite(); err != nil {
+			utilruntime.HandleError(fmt.Errorf("error preparing writes of %s.%s: %w", requestInfo.Resource, requestInfo.APIGroup, err))
+			responsewriters.ErrorNegotiated(
+				apierrors.NewInternalError(fmt.Errorf("error resolving resource")),
+				Codecs, schema.GroupVersion{Group: requestInfo.APIGroup, Version: requestInfo.APIVersion}, w, req,
+			)
+			return
+		}
+		handler(w, req)
+	}
+}
+
+// prepareWrite builds what only writes use, at the first write.
+func (i *crdInfo) prepareWrite() error {
+	_, err := i.typeConverter()
+	return err
 }
 
 func (r *crdHandler) serveResource(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, crdInfo *crdInfo, crd *apiextensionsv1.CustomResourceDefinition, terminating bool, supportedTypes []string) http.HandlerFunc {
@@ -701,9 +716,9 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 	}
 
 	// Only writes compute managed fields.
-	typeConverter := newLazyTypeConverter(func() (managedfields.TypeConverter, error) {
+	typeConverter := lazyTypeConverter(sync.OnceValues(func() (managedfields.TypeConverter, error) {
 		return buildTypeConverter(r.staticOpenAPISpec, crd)
-	})
+	}))
 
 	safeConverter, unsafeConverter, err := r.converterFactory.NewConverter(crd)
 	if err != nil {

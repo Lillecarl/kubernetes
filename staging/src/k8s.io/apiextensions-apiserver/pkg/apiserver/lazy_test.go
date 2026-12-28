@@ -18,46 +18,15 @@ package apiserver
 
 import (
 	"errors"
-	"sync"
-	"sync/atomic"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/managedfields"
 )
 
-func TestLazyTypeConverterBuildsOnce(t *testing.T) {
-	var builds atomic.Int32
-	converter := newLazyTypeConverter(func() (managedfields.TypeConverter, error) {
-		builds.Add(1)
-		return managedfields.NewDeducedTypeConverter(), nil
-	})
-	if builds.Load() != 0 {
-		t.Fatal("the converter was built before its first use")
-	}
-	object := &unstructured.Unstructured{Object: map[string]interface{}{"spec": "a"}}
-	var wg sync.WaitGroup
-	for range 10 {
-		wg.Go(func() {
-			value, err := converter.ObjectToTyped(object)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			if _, err := converter.TypedToObject(value); err != nil {
-				t.Error(err)
-			}
-		})
-	}
-	wg.Wait()
-	if builds.Load() != 1 {
-		t.Errorf("expected one build, got %d", builds.Load())
-	}
-}
-
 func TestLazyTypeConverterBuildError(t *testing.T) {
 	broken := errors.New("broken schema")
-	converter := newLazyTypeConverter(func() (managedfields.TypeConverter, error) { return nil, broken })
+	converter := lazyTypeConverter(func() (managedfields.TypeConverter, error) { return nil, broken })
 	for range 2 {
 		if _, err := converter.ObjectToTyped(&unstructured.Unstructured{}); !errors.Is(err, broken) {
 			t.Errorf("expected the build error, got %v", err)
