@@ -194,25 +194,41 @@ func TestEqualHashesTypes(t *testing.T) {
 }
 
 func BenchmarkEqualDefaults(b *testing.B) {
-	for _, count := range []int{100, 1000} {
-		b.Run(fmt.Sprint(count), func(b *testing.B) {
-			schema := &apiextensions.JSONSchemaProps{Properties: map[string]apiextensions.JSONSchemaProps{}}
-			for i := range count {
-				items := make([]interface{}, 128)
-				for j := range items {
-					items[j] = int64(0)
+	fill := map[string]func(items []interface{}, i int){
+		"integers": func(items []interface{}, i int) {
+			for j := range items {
+				items[j] = int64(0)
+			}
+			items[len(items)-1] = int64(i)
+		},
+		// The bits of i, each as one of two values that differ only in their type.
+		"types": func(items []interface{}, i int) {
+			for j := range items {
+				items[j] = 0.5
+				if i>>j&1 == 1 {
+					items[j] = int64(math.Float64bits(0.5))
 				}
-				items[127] = int64(i)
-				value := apiextensions.JSON(items)
-				schema.Properties[fmt.Sprint("field", i)] = apiextensions.JSONSchemaProps{Type: "array", Default: &value}
 			}
-			for range b.N {
-				b.StopTimer()
-				copied := schema.DeepCopy()
-				b.StartTimer()
-				Equal(copied)
-			}
-		})
+		},
+	}
+	for name, fill := range fill {
+		for _, count := range []int{100, 1000} {
+			b.Run(fmt.Sprint(name, "/", count), func(b *testing.B) {
+				schema := &apiextensions.JSONSchemaProps{Properties: map[string]apiextensions.JSONSchemaProps{}}
+				for i := range count {
+					items := make([]interface{}, 128)
+					fill(items, i)
+					value := apiextensions.JSON(items)
+					schema.Properties[fmt.Sprint("field", i)] = apiextensions.JSONSchemaProps{Type: "array", Default: &value}
+				}
+				for range b.N {
+					b.StopTimer()
+					copied := schema.DeepCopy()
+					b.StartTimer()
+					Equal(copied)
+				}
+			})
+		}
 	}
 }
 
