@@ -91,6 +91,9 @@ func (d *cacheableDownloader) get() (compressed.Document, string, error) {
 			if json, err = filterJSON(json, d.pathPrefixes); err != nil {
 				return compressed.Document{}, "", err
 			}
+		} else if err := checkRaw(json); err != nil {
+			// The caller keeps the last valid spec.
+			return compressed.Document{}, "", err
 		}
 		d.etag = etag
 		d.json = json
@@ -100,6 +103,16 @@ func (d *cacheableDownloader) get() (compressed.Document, string, error) {
 		return compressed.Document{}, "", fmt.Errorf("invalid status code: %v", status)
 	}
 	return d.json, d.etag, nil
+}
+
+// checkRaw returns the error that the merge of the document gives.
+func checkRaw(document compressed.Document) error {
+	json, err := document.Bytes()
+	if err != nil {
+		return err
+	}
+	_, err = aggregator.ParseRawSpec(json)
+	return err
 }
 
 func filterJSON(document compressed.Document, pathPrefixes []string) (compressed.Document, error) {
