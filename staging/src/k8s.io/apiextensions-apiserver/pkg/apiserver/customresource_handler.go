@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -93,12 +94,15 @@ type crdHandler struct {
 	versionDiscoveryHandler *versionDiscoveryHandler
 	groupDiscoveryHandler   *groupDiscoveryHandler
 
+	// customStorageLock protects writes to customStorage, the creation of storages, and destroyed.
 	customStorageLock sync.Mutex
 	// customStorage contains a crdStorageMap
 	// atomic.Value has a very good read performance compared to sync.RWMutex
 	// see https://gist.github.com/dim/152e6bf80e1384ea72e17ac717a5000a
 	// which is suited for most read and rarely write cases
 	customStorage atomic.Value
+	// destroyed tells that no storage may be created any more.
+	destroyed bool
 
 	crdLister listers.CustomResourceDefinitionLister
 
@@ -147,7 +151,7 @@ type crdInfo struct {
 	warnings map[string][]string
 
 	// Storage per version
-	storages map[string]customresource.CustomResourceStorage
+	storages map[string]*lazyStorage
 
 	// Request scope per version
 	requestScopes map[string]*handlers.RequestScope
@@ -162,6 +166,20 @@ type crdInfo struct {
 	storageVersion string
 
 	waitGroup *utilwaitgroup.SafeWaitGroup
+}
+
+// lazyStorage creates the storage of a version for the first request that needs it,
+// because its watch cache holds a copy of every object.
+type lazyStorage struct {
+	create  func() (customresource.CustomResourceStorage, error)
+	created atomic.Pointer[customresource.CustomResourceStorage]
+}
+
+func (s *lazyStorage) destroy() {
+	if storage := s.created.Load(); storage != nil {
+		// destroy only the main storage. Those for the subresources share cacher and etcd clients.
+		storage.CustomResource.DestroyFunc()
+	}
 }
 
 // crdStorageMap goes from customresourcedefinition to its storage
@@ -298,7 +316,7 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	terminating := !crd.DeletionTimestamp.IsZero() || apiextensionshelpers.IsCRDConditionTrue(crd, apiextensionsv1.Terminating)
 
-	crdInfo, err := r.getOrCreateServingInfoFor(crd.UID, crd.Name)
+	crdInfo, crdStorage, err := r.getOrCreateServedStorageFor(crd.UID, crd.Name, requestInfo.APIVersion)
 	if apierrors.IsNotFound(err) {
 		r.delegate.ServeHTTP(w, req)
 		return
@@ -311,7 +329,7 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		)
 		return
 	}
-	if !hasServedCRDVersion(crdInfo.spec, requestInfo.APIVersion) {
+	if crdStorage == nil {
 		r.delegate.ServeHTTP(w, req)
 		return
 	}
@@ -346,11 +364,11 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	switch {
 	case subresource == "status" && subresources != nil && subresources.Status != nil:
-		handlerFunc = r.serveStatus(w, req, requestInfo, crdInfo, terminating, supportedTypes)
+		handlerFunc = r.serveStatus(w, req, requestInfo, crdInfo, crdStorage, terminating, supportedTypes)
 	case subresource == "scale" && subresources != nil && subresources.Scale != nil:
-		handlerFunc = r.serveScale(w, req, requestInfo, crdInfo, terminating, supportedTypes)
+		handlerFunc = r.serveScale(w, req, requestInfo, crdInfo, crdStorage, terminating, supportedTypes)
 	case len(subresource) == 0:
-		handlerFunc = r.serveResource(w, req, requestInfo, crdInfo, crd, terminating, supportedTypes)
+		handlerFunc = r.serveResource(w, req, requestInfo, crdInfo, crdStorage, crd, terminating, supportedTypes)
 	default:
 		responsewriters.ErrorNegotiated(
 			apierrors.NewNotFound(schema.GroupResource{Group: requestInfo.APIGroup, Resource: requestInfo.Resource}, requestInfo.Name),
@@ -366,9 +384,9 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-func (r *crdHandler) serveResource(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, crdInfo *crdInfo, crd *apiextensionsv1.CustomResourceDefinition, terminating bool, supportedTypes []string) http.HandlerFunc {
+func (r *crdHandler) serveResource(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, crdInfo *crdInfo, crdStorage *customresource.CustomResourceStorage, crd *apiextensionsv1.CustomResourceDefinition, terminating bool, supportedTypes []string) http.HandlerFunc {
 	requestScope := crdInfo.requestScopes[requestInfo.APIVersion]
-	storage := crdInfo.storages[requestInfo.APIVersion].CustomResource
+	storage := crdStorage.CustomResource
 
 	switch requestInfo.Verb {
 	case "get":
@@ -416,9 +434,9 @@ func (r *crdHandler) serveResource(w http.ResponseWriter, req *http.Request, req
 	}
 }
 
-func (r *crdHandler) serveStatus(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, crdInfo *crdInfo, terminating bool, supportedTypes []string) http.HandlerFunc {
+func (r *crdHandler) serveStatus(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, crdInfo *crdInfo, crdStorage *customresource.CustomResourceStorage, terminating bool, supportedTypes []string) http.HandlerFunc {
 	requestScope := crdInfo.statusRequestScopes[requestInfo.APIVersion]
-	storage := crdInfo.storages[requestInfo.APIVersion].Status
+	storage := crdStorage.Status
 
 	switch requestInfo.Verb {
 	case "get":
@@ -436,9 +454,9 @@ func (r *crdHandler) serveStatus(w http.ResponseWriter, req *http.Request, reque
 	}
 }
 
-func (r *crdHandler) serveScale(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, crdInfo *crdInfo, terminating bool, supportedTypes []string) http.HandlerFunc {
+func (r *crdHandler) serveScale(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, crdInfo *crdInfo, crdStorage *customresource.CustomResourceStorage, terminating bool, supportedTypes []string) http.HandlerFunc {
 	requestScope := crdInfo.scaleRequestScopes[requestInfo.APIVersion]
-	storage := crdInfo.storages[requestInfo.APIVersion].Scale
+	storage := crdStorage.Scale
 
 	switch requestInfo.Verb {
 	case "get":
@@ -580,8 +598,7 @@ func (r *crdHandler) tearDown(oldInfo *crdInfo) {
 	}
 
 	for _, storage := range oldInfo.storages {
-		// destroy only the main storage. Those for the subresources share cacher and etcd clients.
-		storage.CustomResource.DestroyFunc()
+		storage.destroy()
 	}
 }
 
@@ -590,6 +607,7 @@ func (r *crdHandler) tearDown(oldInfo *crdInfo) {
 func (r *crdHandler) destroy() {
 	r.customStorageLock.Lock()
 	defer r.customStorageLock.Unlock()
+	r.destroyed = true
 
 	storageMap := r.customStorage.Load().(crdStorageMap)
 	for _, crdInfo := range storageMap {
@@ -597,7 +615,7 @@ func (r *crdHandler) destroy() {
 			// DestroyFunc have to be implemented in idempotent way,
 			// so the potential race with r.tearDown() (being called
 			// from a goroutine) is safe.
-			storage.CustomResource.DestroyFunc()
+			storage.destroy()
 		}
 	}
 }
@@ -605,23 +623,68 @@ func (r *crdHandler) destroy() {
 // GetCustomResourceListerCollectionDeleter returns the ListerCollectionDeleter of
 // the given crd.
 func (r *crdHandler) GetCustomResourceListerCollectionDeleter(crd *apiextensionsv1.CustomResourceDefinition) (finalizer.ListerCollectionDeleter, error) {
-	info, err := r.getOrCreateServingInfoFor(crd.UID, crd.Name)
+	r.customStorageLock.Lock()
+	defer r.customStorageLock.Unlock()
+	info, err := r.getOrCreateServingInfoFor_locked(crd.UID, crd.Name)
 	if err != nil {
 		return nil, err
 	}
-	return info.storages[info.storageVersion].CustomResource, nil
+	storage, err := r.getOrCreateStorage_locked(info, info.storageVersion)
+	if err != nil {
+		return nil, err
+	}
+	return storage.CustomResource, nil
 }
 
-// getOrCreateServingInfoFor gets the CRD serving info for the given CRD UID if the key exists in the storage map.
-// Otherwise the function fetches the up-to-date CRD using the given CRD name and creates CRD serving info.
-func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crdInfo, error) {
-	storageMap := r.customStorage.Load().(crdStorageMap)
-	if ret, ok := storageMap[uid]; ok {
-		return ret, nil
+// getOrCreateServedStorageFor gets the CRD serving info and the storage of the given version for the given CRD UID.
+// It creates them if they do not exist. The storage is nil if the CRD does not serve the version.
+func (r *crdHandler) getOrCreateServedStorageFor(uid types.UID, name, version string) (*crdInfo, *customresource.CustomResourceStorage, error) {
+	if info, ok := r.customStorage.Load().(crdStorageMap)[uid]; ok && hasServedCRDVersion(info.spec, version) {
+		if storage := info.storages[version].created.Load(); storage != nil {
+			return info, storage, nil
+		}
 	}
 
 	r.customStorageLock.Lock()
 	defer r.customStorageLock.Unlock()
+	info, err := r.getOrCreateServingInfoFor_locked(uid, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !hasServedCRDVersion(info.spec, version) {
+		return info, nil, nil
+	}
+	storage, err := r.getOrCreateStorage_locked(info, version)
+	return info, storage, err
+}
+
+// getOrCreateStorage_locked gets the storage of a version, and creates it if it does not exist.
+// NOTE: Caller MUST hold r.customStorageLock since it got the info from r.customStorage. Then tearDown,
+// which runs after the info is removed from there, sees every storage.
+func (r *crdHandler) getOrCreateStorage_locked(info *crdInfo, version string) (*customresource.CustomResourceStorage, error) {
+	lazy := info.storages[version]
+	if storage := lazy.created.Load(); storage != nil {
+		return storage, nil
+	}
+	if r.destroyed {
+		return nil, errors.New("the server is shutting down")
+	}
+	storage, err := lazy.create()
+	if err != nil {
+		return nil, err
+	}
+	lazy.created.Store(&storage)
+	return &storage, nil
+}
+
+// getOrCreateServingInfoFor_locked gets the CRD serving info for the given CRD UID if the key exists in the storage map.
+// Otherwise the function fetches the up-to-date CRD using the given CRD name and creates CRD serving info.
+// NOTE: Caller MUST hold r.customStorageLock.
+func (r *crdHandler) getOrCreateServingInfoFor_locked(uid types.UID, name string) (*crdInfo, error) {
+	storageMap := r.customStorage.Load().(crdStorageMap)
+	if ret, ok := storageMap[uid]; ok {
+		return ret, nil
+	}
 
 	// Get the up-to-date CRD when we have the lock, to avoid racing with updateCustomResourceDefinition.
 	// If updateCustomResourceDefinition sees an update and happens later, the storage will be deleted and
@@ -631,7 +694,6 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 	if err != nil {
 		return nil, err
 	}
-	storageMap = r.customStorage.Load().(crdStorageMap)
 	if ret, ok := storageMap[crd.UID]; ok {
 		return ret, nil
 	}
@@ -643,9 +705,11 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 
 	// Scope/Storages per version.
 	requestScopes := map[string]*handlers.RequestScope{}
-	storages := map[string]customresource.CustomResourceStorage{}
+	storages := map[string]*lazyStorage{}
 	statusScopes := map[string]*handlers.RequestScope{}
 	scaleScopes := map[string]*handlers.RequestScope{}
+	// The status scope of each version needs the reset fields of all versions.
+	statusResetFields := map[fieldpath.APIVersion]*fieldpath.Set{}
 	deprecated := map[string]bool{}
 	warnings := map[string][]string{}
 
@@ -772,7 +836,7 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 	}
 
 	for _, v := range crd.Spec.Versions {
-		// Do not construct storage if version is neither served nor stored
+		// Do not prepare storage if version is neither served nor stored
 		if !v.Storage && !v.Served {
 			continue
 		}
@@ -853,38 +917,42 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 
 		listKind := schema.GroupVersionKind{Group: crd.Spec.Group, Version: v.Name, Kind: crd.Status.AcceptedNames.ListKind}
 
-		storages[v.Name], err = customresource.NewStorage(
-			resource.GroupResource(),
-			singularResource.GroupResource(),
+		strategy := customresource.NewStrategy(
+			typer,
+			crd.Spec.Scope == apiextensionsv1.NamespaceScoped,
 			kind,
-			listKind,
-			customresource.NewStrategy(
-				typer,
-				crd.Spec.Scope == apiextensionsv1.NamespaceScoped,
-				kind,
-				validator,
-				statusValidator,
-				structuralSchemas[v.Name],
-				statusSpec,
-				scaleSpec,
-				v.SelectableFields,
-			),
-			crdConversionRESTOptionsGetter{
-				RESTOptionsGetter:     r.restOptionsGetter,
-				converter:             safeConverter,
-				decoderVersion:        schema.GroupVersion{Group: crd.Spec.Group, Version: v.Name},
-				encoderVersion:        schema.GroupVersion{Group: crd.Spec.Group, Version: storageVersion},
-				structuralSchemas:     structuralSchemas,
-				structuralSchemaGK:    kind.GroupKind(),
-				preserveUnknownFields: crd.Spec.PreserveUnknownFields,
-			},
-			crd.Status.AcceptedNames.Categories,
-			table,
-			replicasPathInCustomResource,
+			validator,
+			statusValidator,
+			structuralSchemas[v.Name],
+			statusSpec,
+			scaleSpec,
+			v.SelectableFields,
 		)
-		if err != nil {
-			return nil, err
+		if statusSpec != nil {
+			maps.Copy(statusResetFields, customresource.NewStatusStrategy(strategy).GetResetFields())
 		}
+
+		storages[v.Name] = &lazyStorage{create: func() (customresource.CustomResourceStorage, error) {
+			return customresource.NewStorage(
+				resource.GroupResource(),
+				singularResource.GroupResource(),
+				kind,
+				listKind,
+				strategy,
+				crdConversionRESTOptionsGetter{
+					RESTOptionsGetter:     r.restOptionsGetter,
+					converter:             safeConverter,
+					decoderVersion:        schema.GroupVersion{Group: crd.Spec.Group, Version: v.Name},
+					encoderVersion:        schema.GroupVersion{Group: crd.Spec.Group, Version: storageVersion},
+					structuralSchemas:     structuralSchemas,
+					structuralSchemaGK:    kind.GroupKind(),
+					preserveUnknownFields: crd.Spec.PreserveUnknownFields,
+				},
+				crd.Status.AcceptedNames.Categories,
+				table,
+				replicasPathInCustomResource,
+			)
+		}}
 
 		clusterScoped := crd.Spec.Scope == apiextensionsv1.ClusterScoped
 
@@ -977,18 +1045,17 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 
 			MetaGroupVersion: metav1.SchemeGroupVersion,
 
-			TableConvertor: storages[v.Name].CustomResource,
+			TableConvertor: table,
 
 			Authorizer: r.authorizer,
 
 			MaxRequestBodyBytes: r.maxRequestBodyBytes,
 		}
 
-		resetFields := storages[v.Name].CustomResource.GetResetFields()
 		reqScope, err = scopeWithFieldManager(
 			typeConverter,
 			reqScope,
-			resetFields,
+			strategy.GetResetFields(),
 			"",
 		)
 		if err != nil {
@@ -1046,7 +1113,6 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 		}
 	}
 
-	statusResetFields := getStatusResetFields(crd, storages)
 	statusScopes, err = setStatusScope(crd, requestScopes, typeConverter, statusResetFields, statusScopes)
 	if err != nil {
 		return nil, err
@@ -1073,21 +1139,6 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 	r.customStorage.Store(storageMap2)
 
 	return ret, nil
-}
-
-// getStatusResetFields returns the reset fields which include all versions for the status subresource of the CRD.
-func getStatusResetFields(crd *apiextensionsv1.CustomResourceDefinition, storages map[string]customresource.CustomResourceStorage) map[fieldpath.APIVersion]*fieldpath.Set {
-	var statusResetFields = make(map[fieldpath.APIVersion]*fieldpath.Set)
-	for _, value := range crd.Spec.Versions {
-		if storages[value.Name].Status == nil {
-			continue
-		}
-		resetField := storages[value.Name].Status.GetResetFields()
-		for apiVersion, set := range resetField {
-			statusResetFields[apiVersion] = set
-		}
-	}
-	return statusResetFields
 }
 
 // setStatusScope sets the status scope for each version of the CRD.
