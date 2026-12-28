@@ -23,14 +23,16 @@ import (
 	"reflect"
 )
 
-// Equal replaces equal maps, slices, strings and pointer targets below each root
-// with one of them. The roots are pointers, and share with each other. Nothing
-// may modify them afterwards; a deep copy shares nothing.
+// Equal replaces equal maps, and equal structs behind pointers, below each root
+// with one of them. The roots are pointers, and share with each other. A
+// schema of a CustomResourceDefinition repeats large parts, for example the
+// fields of a pod.
 //
-// A schema of a CustomResourceDefinition repeats large parts, for example the
-// fields of a pod, and its versions are mostly the same.
+// Nothing may modify the values afterwards, not even one that has no other
+// reader: a write to one part, or a decode into it, also changes the parts that
+// are equal to it. Modify a deep copy.
 func Equal(roots ...interface{}) {
-	s := newSharer()
+	s := &sharer{seed: maphash.MakeSeed(), values: map[key][]reflect.Value{}}
 	for _, root := range roots {
 		if v := reflect.ValueOf(root); !v.IsNil() {
 			s.visit(v.Elem())
@@ -44,28 +46,21 @@ type key struct {
 }
 
 type sharer struct {
-	seed    maphash.Seed
-	strings map[string]string
-	values  map[key][]reflect.Value
-}
-
-func newSharer() *sharer {
-	return &sharer{
-		seed:    maphash.MakeSeed(),
-		strings: map[string]string{},
-		values:  map[key][]reflect.Value{},
-	}
+	seed   maphash.Seed
+	values map[key][]reflect.Value
 }
 
 // visit shares everything below v and returns a hash of v. Equal values have
-// equal hashes. Children come first, so a comparison of two values stops at
-// the children that they share.
+// equal hashes. Different values with the same hash are compared with each
+// other, so the hash covers everything that a schema can have many of. Children
+// come first, so a comparison of two values stops at the children that they
+// share.
 func (s *sharer) visit(v reflect.Value) uint64 {
 	if !v.CanSet() {
 		return 0
 	}
 	if v.CanFloat() {
-		// Before IsZero, for which -0 is 0. The hash is all that tells them apart.
+		// Before IsZero, for which -0 is 0. A comparison does not tell them apart either.
 		return math.Float64bits(v.Float())
 	}
 	if v.IsZero() {
@@ -73,15 +68,7 @@ func (s *sharer) visit(v reflect.Value) uint64 {
 	}
 	switch v.Kind() {
 	case reflect.String:
-		text := v.String()
-		if known, ok := s.strings[text]; ok {
-			v.SetString(known)
-		} else {
-			s.strings[text] = text
-		}
-		return maphash.String(s.seed, text)
-	case reflect.Bool:
-		return 1
+		return maphash.String(s.seed, v.String())
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return uint64(v.Int())
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
@@ -93,21 +80,25 @@ func (s *sharer) visit(v reflect.Value) uint64 {
 		}
 		return hash
 	case reflect.Pointer:
-		return s.share(v, s.mix(1, s.visit(v.Elem())))
+		hash := s.mix(1, s.visit(v.Elem()))
+		if v.Elem().Kind() == reflect.Struct {
+			s.share(v, hash)
+		}
+		return hash
 	case reflect.Slice:
+		// The list can be in a map that is shared. Without space behind it, an
+		// append to it makes a new list.
+		v.Set(v.Slice3(0, v.Len(), v.Len()))
 		if v.Type().Elem().Kind() == reflect.Uint8 {
-			return s.share(v, maphash.Bytes(s.seed, v.Bytes()))
+			return maphash.Bytes(s.seed, v.Bytes())
 		}
 		// Not 0, which is the hash of nil.
 		hash := uint64(v.Len()) + 1
 		for i := range v.Len() {
 			hash = s.mix(hash, s.visit(v.Index(i)))
 		}
-		// Without space behind it, an append to one list cannot write into another.
-		v.Set(v.Slice3(0, v.Len(), v.Len()))
-		return s.share(v, hash)
+		return hash
 	case reflect.Map:
-		// Not 0, which is the hash of nil.
 		hash := uint64(v.Len()) + 1
 		name, value := reflect.New(v.Type().Key()).Elem(), reflect.New(v.Type().Elem()).Elem()
 		for entries := v.MapRange(); entries.Next(); {
@@ -117,67 +108,36 @@ func (s *sharer) visit(v reflect.Value) uint64 {
 			hash += s.mix(s.visit(name), s.visit(value))
 			v.SetMapIndex(name, value)
 		}
-		return s.share(v, hash)
+		s.share(v, hash)
+		return hash
 	case reflect.Interface:
-		return s.literal(v.Interface())
+		// The value of an interface cannot be set, a copy can.
+		held := reflect.New(v.Elem().Type()).Elem()
+		held.Set(v.Elem())
+		hash := s.visit(held)
+		if kind := held.Kind(); kind == reflect.Map || kind == reflect.Slice || kind == reflect.Pointer {
+			v.Set(held)
+		}
+		// With the type, because 1, true and "" are different values.
+		return maphash.Comparable(s.seed, key{held.Type(), hash})
 	default:
 		return 1
 	}
 }
 
-// literal returns a hash of the value of an interface: a JSON value such as a
-// default, or validation rules. A schema can have many different ones, and each
-// is compared with all others that have the same hash. The hash covers the
-// type, because 1, true and "" are different values.
-func (s *sharer) literal(value interface{}) uint64 {
-	switch value := value.(type) {
-	case string:
-		return s.mix(1, maphash.String(s.seed, value))
-	case bool:
-		if value {
-			return s.mix(2, 1)
-		}
-		return s.mix(2, 0)
-	case int64:
-		return s.mix(3, uint64(value))
-	case float64:
-		return s.mix(4, math.Float64bits(value))
-	case []interface{}:
-		hash := s.mix(5, uint64(len(value)))
-		for _, item := range value {
-			hash = s.mix(hash, s.literal(item))
-		}
-		return hash
-	case map[string]interface{}:
-		hash := s.mix(6, uint64(len(value)))
-		for name, item := range value {
-			hash += s.mix(maphash.String(s.seed, name), s.literal(item))
-		}
-		return hash
-	case nil:
-		return 0
-	default:
-		// The value of an interface cannot be set, a copy can.
-		held := reflect.New(reflect.TypeOf(value)).Elem()
-		held.Set(reflect.ValueOf(value))
-		return s.mix(7, s.visit(held))
-	}
-}
-
 // share sets v to the first value that is equal to it.
-func (s *sharer) share(v reflect.Value, hash uint64) uint64 {
+func (s *sharer) share(v reflect.Value, hash uint64) {
 	k := key{v.Type(), hash}
 	for _, known := range s.values[k] {
 		if reflect.DeepEqual(known.Interface(), v.Interface()) {
 			v.Set(known)
-			return hash
+			return
 		}
 	}
 	// v itself is a field that can change; keep what it holds now.
 	held := reflect.New(v.Type()).Elem()
 	held.Set(v)
 	s.values[k] = append(s.values[k], held)
-	return hash
 }
 
 // mix depends on the seed, so nobody can write a schema whose parts all have the same hash.
