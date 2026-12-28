@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
 
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/share"
 	crdtable "k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/tableconvertor"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -58,11 +59,19 @@ func NewREST(scheme *runtime.Scheme, optsGetter generic.RESTOptionsGetter) (*RES
 
 		TableConvertor: crdtable.New(),
 	}
-	options := &generic.StoreOptions{RESTOptions: optsGetter, AttrFunc: GetAttrs}
+	options := &generic.StoreOptions{RESTOptions: optsGetter, AttrFunc: GetAttrs, DecodeDecorator: shareSchemas}
 	if err := store.CompleteWithOptions(options); err != nil {
 		return nil, err
 	}
 	return &REST{store}, nil
+}
+
+// shareSchemas makes the storage, and its watch cache, hold the equal parts of the
+// schemas in a CustomResourceDefinition only once.
+func shareSchemas(obj runtime.Object) {
+	if crd, ok := obj.(*apiextensions.CustomResourceDefinition); ok {
+		share.Equal(&crd.Spec)
+	}
 }
 
 // Implement ShortNamesProvider
