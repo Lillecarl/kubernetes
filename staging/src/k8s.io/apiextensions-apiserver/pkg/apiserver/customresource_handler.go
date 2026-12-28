@@ -128,6 +128,11 @@ type crdHandler struct {
 	// of TypeMeta and ObjectMeta
 	staticOpenAPISpec map[string]*spec.Schema
 
+	// typeConverterLock lets one type converter be built at a time. After a
+	// start, controllers can write to every CRD at once, and a build needs a lot
+	// of memory for a short time.
+	typeConverterLock sync.Mutex
+
 	// The limit on the request size that would be accepted and decoded in a write request
 	// 0 means no limit.
 	maxRequestBodyBytes int64
@@ -734,6 +739,8 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 
 	// Only writes compute managed fields.
 	typeConverter := lazyTypeConverter(sync.OnceValues(func() (managedfields.TypeConverter, error) {
+		r.typeConverterLock.Lock()
+		defer r.typeConverterLock.Unlock()
 		return buildTypeConverter(r.staticOpenAPISpec, crd)
 	}))
 
