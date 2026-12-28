@@ -2872,6 +2872,22 @@ func testCachingDeleteEvents(t *testing.T) {
 	verifyEvents(t, allEventsWatcher, allEvents, true)
 	verifyEvents(t, fooEventsWatcher, fooEvents, true)
 	verifyEvents(t, barEventsWatcher, barEvents, true)
+
+	// A resync of stalled watchers reads the events in the history, so dispatching must not change them.
+	cacher.watchCache.RLock()
+	defer cacher.watchCache.RUnlock()
+	history := cacher.watchCache.history
+	if history.endIndex == history.startIndex {
+		t.Error("no events in the history")
+	}
+	for i := history.startIndex; i < history.endIndex; i++ {
+		event := history.cache[i%history.capacity]
+		_, object := event.Object.(*cachingObject)
+		_, prevObject := event.PrevObject.(*cachingObject)
+		if object || prevObject || !event.timeline[metrics.PointDispatchStarted].IsZero() || !event.timeline[metrics.PointWatcherEnqueued].IsZero() {
+			t.Errorf("dispatching changed the %v event at %d in the history", event.Type, event.ResourceVersion)
+		}
+	}
 }
 
 func testCachingObjects(t *testing.T, watchersCount int) {
@@ -3574,6 +3590,30 @@ func TestForEachSelectionKey(t *testing.T) {
 				func() { calls = append(calls, "all index values") })
 			require.Equal(t, scenario.expected, calls)
 		})
+	}
+}
+
+func TestDispatchMarksStart(t *testing.T) {
+	cacher, _, err := newTestCacher(&cachertesting.MockStorage{})
+	require.NoError(t, err)
+	defer cacher.Stop()
+
+	// Nothing processes the input of this watcher, so the test can read it.
+	w := newCacheWatcher(1, filterAny, func(bool) {}, storage.APIObjectVersioner{}, time.Now().Add(time.Minute), true,
+		schema.GroupResource{Resource: "pods"}, metrics.NewNoopWatcherMetricsObservers(), testingclock.NewFakeClock(time.Now()), "1", watchSelector{}, 0, nil)
+	cacher.Lock()
+	cacher.watchers.addWatcher(w)
+	cacher.Unlock()
+
+	pod := &examplev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pod", ResourceVersion: "1001"}}
+	require.NoError(t, cacher.watchCache.Add(pod))
+	select {
+	case input := <-w.input:
+		if input.event.timeline[metrics.PointDispatchStarted].IsZero() {
+			t.Error("the event does not say when its dispatch started")
+		}
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("no event")
 	}
 }
 

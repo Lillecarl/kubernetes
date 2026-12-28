@@ -295,7 +295,7 @@ type Cacher struct {
 	// See: https://golang.org/pkg/sync/atomic/ for more information
 	incomingHWM storage.HighWaterMark
 	// Incoming events that should be dispatched to watchers.
-	incoming chan watchCacheEvent
+	incoming chan *watchCacheEvent
 
 	resourcePrefix string
 
@@ -451,7 +451,7 @@ func NewCacherFromConfig(config Config) (*Cacher, error) {
 			indexWatchers: make(map[string]watchersMap),
 		},
 		// TODO: Figure out the correct value for the buffer size.
-		incoming:              make(chan watchCacheEvent, 100),
+		incoming:              make(chan *watchCacheEvent, 100),
 		dispatchTimeoutBudget: newTimeBudget(),
 		// We need to (potentially) stop both:
 		// - wait.Until go-routine
@@ -1251,7 +1251,7 @@ func (c *Cacher) processEvent(event *watchCacheEvent) {
 		// Monitor if this gets backed up, and how much.
 		klog.V(1).Infof("cacher (%v): %v objects queued in incoming channel.", c.groupResource.String(), curLen)
 	}
-	c.incoming <- *event
+	c.incoming <- event
 }
 
 func (c *Cacher) dispatchEvents() {
@@ -1293,8 +1293,7 @@ func (c *Cacher) dispatchEvents() {
 			// of a bookmark event or regular Add/Update/Delete operation by
 			// checking if resourceVersion here has changed.
 			if event.Type != watch.Bookmark {
-				event.timeline.MarkAt(metrics.PointDispatchStarted, c.clock.Now())
-				c.dispatchEvent(&event)
+				c.dispatchEvent(event)
 				metrics.EventsCounter.WithLabelValues(c.groupResource.Group, c.groupResource.Resource).Inc()
 			}
 			lastProcessedResourceVersion = event.ResourceVersion
@@ -1347,7 +1346,9 @@ func setCachingObjects(event *watchCacheEvent, versioner storage.Versioner) {
 	}
 }
 
+// dispatchEvent must not change the event, which is also in the history of the watch cache.
 func (c *Cacher) dispatchEvent(event *watchCacheEvent) {
+	started := c.clock.Now()
 	c.startDispatching(event)
 	defer c.finishDispatching()
 	// Watchers stopped after startDispatching will be delayed to finishDispatching,
@@ -1364,6 +1365,7 @@ func (c *Cacher) dispatchEvent(event *watchCacheEvent) {
 		}
 	} else {
 		event = c.prepareEventForDispatch(event)
+		event.timeline.MarkAt(metrics.PointDispatchStarted, started)
 
 		c.blockedWatchers = c.blockedWatchers[:0]
 		for _, watcher := range c.watchersBuffer {
@@ -1455,9 +1457,9 @@ func (c *Cacher) startDispatchingBookmarkEventsLocked() {
 // startDispatching chooses watchers potentially interested in a given event
 // a marks dispatching as true.
 func (c *Cacher) startDispatching(event *watchCacheEvent) {
-	// It is safe to call triggerValuesThreadUnsafe here, because at this
-	// point only this thread can access this event (we create a separate
-	// watchCacheEvent for every dispatch).
+	// It is safe to call triggerValuesThreadUnsafe here: nobody changes an
+	// event of the history, and only the copy that prepareEventForDispatch
+	// makes later holds cachingObjects.
 	triggerValues, supported := c.triggerValuesThreadUnsafe(event)
 
 	c.Lock()
