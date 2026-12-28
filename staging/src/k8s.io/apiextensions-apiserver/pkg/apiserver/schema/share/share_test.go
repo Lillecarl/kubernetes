@@ -144,6 +144,54 @@ func TestEqualKeepsTheContent(t *testing.T) {
 	}
 }
 
+// Each comparison with a value that is not equal costs time, so many different values need different hashes.
+func TestEqualHashesLiterals(t *testing.T) {
+	const count = 100
+	literals := map[string]func(i int) interface{}{
+		"string":  func(i int) interface{} { return fmt.Sprint(i) },
+		"integer": func(i int) interface{} { return int64(i + 1) },
+		"number":  func(i int) interface{} { return float64(i) + 0.5 },
+		"array":   func(i int) interface{} { return []interface{}{int64(0), true, int64(i)} },
+		"object":  func(i int) interface{} { return map[string]interface{}{"a": nil, "b": int64(i)} },
+	}
+	for name, literal := range literals {
+		t.Run(name, func(t *testing.T) {
+			s := newSharer()
+			for i := range count {
+				value := apiextensions.JSON(literal(i))
+				schema := &apiextensions.JSONSchemaProps{Default: &value}
+				s.visit(reflect.ValueOf(schema).Elem())
+			}
+			if len(s.values) != count {
+				t.Errorf("expected %d hashes, got %d", count, len(s.values))
+			}
+		})
+	}
+}
+
+func BenchmarkEqualDefaults(b *testing.B) {
+	for _, count := range []int{100, 1000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			schema := &apiextensions.JSONSchemaProps{Properties: map[string]apiextensions.JSONSchemaProps{}}
+			for i := range count {
+				items := make([]interface{}, 128)
+				for j := range items {
+					items[j] = int64(0)
+				}
+				items[127] = int64(i)
+				value := apiextensions.JSON(items)
+				schema.Properties[fmt.Sprint("field", i)] = apiextensions.JSONSchemaProps{Type: "array", Default: &value}
+			}
+			for range b.N {
+				b.StopTimer()
+				copied := schema.DeepCopy()
+				b.StartTimer()
+				Equal(copied)
+			}
+		})
+	}
+}
+
 func BenchmarkEqual(b *testing.B) {
 	r := rand.New(rand.NewSource(1))
 	schema := random(r, 9)
