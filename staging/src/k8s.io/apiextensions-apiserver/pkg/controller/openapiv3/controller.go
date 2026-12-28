@@ -214,7 +214,9 @@ func (c *Controller) updateGroupVersion(gv schema.GroupVersion) error {
 		for _, schemaName := range spec.schemas {
 			if schemaNames.Has(schemaName) {
 				// The published spec stays.
-				return fmt.Errorf("failed to merge specs: more than one CRD defines schema %s", schemaName)
+				err := fmt.Errorf("failed to merge the OpenAPI v3 specs of %s: more than one CRD defines schema %s", gv, schemaName)
+				utilruntime.HandleError(err)
+				return err
 			}
 			schemaNames.Insert(schemaName)
 		}
