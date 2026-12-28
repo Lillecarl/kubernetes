@@ -28,9 +28,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"sigs.k8s.io/yaml"
 
@@ -455,6 +458,28 @@ func TestRouting(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// Requests read the CRD of the informer while the validator is built.
+func TestLazySchemaValidatorDoesNotWriteToTheCRD(t *testing.T) {
+	node := func() apiextensionsv1.JSONSchemaProps {
+		return apiextensionsv1.JSONSchemaProps{Type: "object", Required: []string{strings.Clone("name")}}
+	}
+	schema := node()
+	schema.Properties = map[string]apiextensionsv1.JSONSchemaProps{"a": node(), "b": node()}
+	memory := func() (result []*byte) {
+		for _, required := range [][]string{schema.Required, schema.Properties["a"].Required, schema.Properties["b"].Required} {
+			result = append(result, unsafe.StringData(required[0]))
+		}
+		return result
+	}
+	before := memory()
+	if result := newLazySchemaValidator(&schema).Validate(map[string]interface{}{"name": 1}); !result.IsValid() {
+		t.Errorf("unexpected errors: %v", result.Errors)
+	}
+	if !slices.Equal(before, memory()) {
+		t.Error("the strings of the CRD were replaced")
 	}
 }
 

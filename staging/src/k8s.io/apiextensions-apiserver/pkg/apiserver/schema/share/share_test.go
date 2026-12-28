@@ -24,6 +24,7 @@ import (
 
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	"k8s.io/kube-openapi/pkg/validation/spec"
 	"k8s.io/utils/ptr"
 )
 
@@ -108,6 +109,24 @@ func TestEqualComparesEveryField(t *testing.T) {
 		}
 		if !reflect.DeepEqual(filled, want) {
 			t.Errorf("%s: expected %v, got %v", kind.Field(i).Name, want, filled)
+		}
+	}
+}
+
+// The target of a reference is in fields that reflection cannot set.
+func TestEqualComparesReferences(t *testing.T) {
+	schema := &spec.Schema{SchemaProps: spec.SchemaProps{Properties: map[string]spec.Schema{
+		"a": {SchemaProps: spec.SchemaProps{Not: spec.RefSchema("#/definitions/a")}},
+		"b": {SchemaProps: spec.SchemaProps{Not: spec.RefSchema("#/definitions/b")}},
+		"c": {SchemaProps: spec.SchemaProps{Not: spec.RefSchema("#/definitions/b")}},
+	}}}
+	Equal(schema)
+	if schema.Properties["b"].Not != schema.Properties["c"].Not {
+		t.Error("equal references are not shared")
+	}
+	for name, want := range map[string]string{"a": "#/definitions/a", "b": "#/definitions/b"} {
+		if got := schema.Properties[name].Not.Ref.String(); got != want {
+			t.Errorf("%s: expected %s, got %s", name, want, got)
 		}
 	}
 }
