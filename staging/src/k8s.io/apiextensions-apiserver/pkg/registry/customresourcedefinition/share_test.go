@@ -24,29 +24,27 @@ import (
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/install"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apiserver/pkg/registry/generic"
+	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/apiserver/pkg/storage/storagebackend"
+	"k8s.io/apiserver/pkg/storage/storagebackend/factory"
+	"k8s.io/client-go/tools/cache"
 )
-
-type fakeRESTOptionsGetter struct{ config *storagebackend.ConfigForResource }
-
-func (g fakeRESTOptionsGetter) GetRESTOptions(schema.GroupResource, runtime.Object) (generic.RESTOptions, error) {
-	return generic.RESTOptions{StorageConfig: g.config, Decorator: generic.UndecoratedStorage}, nil
-}
 
 func TestStorageDecodesSharedSchemas(t *testing.T) {
 	scheme := runtime.NewScheme()
 	install.Install(scheme)
 	plain := serializer.NewCodecFactory(scheme).LegacyCodec(apiextensionsv1.SchemeGroupVersion)
-	getter := fakeRESTOptionsGetter{&storagebackend.ConfigForResource{Config: storagebackend.Config{Codec: plain}}}
-	options, err := sharingRESTOptionsGetter{getter}.GetRESTOptions(schema.GroupResource{}, nil)
+	rest, err := NewREST(scheme, generic.RESTOptions{
+		StorageConfig:  &storagebackend.ConfigForResource{Config: storagebackend.Config{Codec: plain}},
+		ResourcePrefix: "customresourcedefinitions",
+		Decorator: func(*storagebackend.ConfigForResource, string, generic.CacheKeyFunc, storage.ReverseKeyFunc, func() runtime.Object, func() runtime.Object, storage.AttrFunc, storage.IndexerFuncs, *cache.Indexers) (storage.Interface, factory.DestroyFunc, error) {
+			return nil, func() {}, nil
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if getter.config.Codec != plain {
-		t.Error("the configuration of other resources changed")
 	}
 
 	data := []byte(`{"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "spec": {"versions": [
@@ -59,7 +57,7 @@ func TestStorageDecodesSharedSchemas(t *testing.T) {
 		}
 		return into
 	}
-	shared, want := decode(options.StorageConfig.Codec), decode(plain)
+	shared, want := decode(rest.Storage.Codec), decode(plain)
 	if !reflect.DeepEqual(shared, want) {
 		t.Errorf("expected %v, got %v", want, shared)
 	}

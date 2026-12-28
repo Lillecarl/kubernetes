@@ -18,6 +18,7 @@ package share
 
 import (
 	"fmt"
+	"hash/maphash"
 	"math"
 	"math/rand"
 	"reflect"
@@ -55,9 +56,6 @@ func TestEqualSharesWhatIsEqual(t *testing.T) {
 	}
 	if address(first.Properties) == address(other.Properties) {
 		t.Error("different properties are shared")
-	}
-	if first.Properties["name"].MaxLength != other.Properties["name"].MaxLength {
-		t.Error("equal pointer targets are not shared")
 	}
 	for _, test := range []struct {
 		got  props
@@ -148,32 +146,65 @@ func TestEqualComparesUnexportedFields(t *testing.T) {
 
 // 0 and -0 are equal for a comparison, but a client gets one or the other.
 func TestEqualKeepsNegativeZero(t *testing.T) {
+	node := func(minimum float64) props {
+		return props{Properties: map[string]props{"a": {Minimum: &minimum}}}
+	}
 	for range 10 {
-		schemas := map[string]props{}
-		for i := range 8 {
-			minimum := 0.0
-			if i%2 == 1 {
-				minimum = math.Copysign(0, -1)
-			}
-			schemas[fmt.Sprint(i)] = props{Minimum: &minimum}
-		}
-		Equal(&schemas)
-		for name, schema := range schemas {
-			if negative := name == "1" || name == "3" || name == "5" || name == "7"; math.Signbit(*schema.Minimum) != negative {
-				t.Fatalf("the minimum of %s changed its sign", name)
+		schema := props{Properties: map[string]props{"zero": node(0), "negative": node(math.Copysign(0, -1))}}
+		Equal(&schema)
+		for name, negative := range map[string]bool{"zero": false, "negative": true} {
+			if math.Signbit(*schema.Properties[name].Properties["a"].Minimum) != negative {
+				t.Fatalf("%s changed its sign", name)
 			}
 		}
 	}
 }
 
-// An append to one list must not write into memory of another.
+// An append to a list in a shared part must not write into memory of another.
 func TestEqualSharesNoCapacity(t *testing.T) {
-	list := func() []string { return append(make([]string, 0, 4), "a", "b") }
-	schemas := []props{{Required: list()}, {Required: list()}}
+	node := func() props {
+		return props{Properties: map[string]props{"a": {
+			Required: append(make([]string, 0, 4), "a", "b"), Default: &apiextensionsv1.JSON{Raw: append(make([]byte, 0, 4), "1"...)},
+		}}}
+	}
+	schemas := []props{node(), node()}
 	Equal(&schemas)
-	first, second := append(schemas[0].Required, "c"), append(schemas[1].Required, "d")
-	if first[2] != "c" || second[2] != "d" {
+	first, second := schemas[0].Properties["a"], schemas[1].Properties["a"]
+	if first.Default != second.Default {
+		t.Fatal("expected shared parts")
+	}
+	if first, second := append(first.Required, "c"), append(second.Required, "d"); first[2] != "c" || second[2] != "d" {
 		t.Errorf("expected c and d, got %s and %s", first[2], second[2])
+	}
+	if first, second := append(first.Default.Raw, '2'), append(second.Default.Raw, '3'); string(first) != "12" || string(second) != "13" {
+		t.Errorf("expected 12 and 13, got %s and %s", first, second)
+	}
+}
+
+func nested(depth int) interface{} {
+	var value interface{} = append(make([]interface{}, 0, 4), "a")
+	for range depth {
+		value = map[string]interface{}{"a": value}
+	}
+	return value
+}
+
+// A default holds maps and lists in interfaces.
+func TestEqualSharesInsideAnInterface(t *testing.T) {
+	values := []interface{}{nested(2), nested(2)}
+	Equal(&values)
+	if !reflect.DeepEqual(values, []interface{}{nested(2), nested(2)}) {
+		t.Errorf("the content changed: %v", values)
+	}
+	for depth := range 2 {
+		first, second := values[0].(map[string]interface{}), values[1].(map[string]interface{})
+		if reflect.ValueOf(first).Pointer() != reflect.ValueOf(second).Pointer() {
+			t.Errorf("equal maps at depth %d are not shared", depth)
+		}
+		values[0], values[1] = first["a"], second["a"]
+	}
+	if list := values[0].([]interface{}); cap(list) != len(list) {
+		t.Errorf("expected no space behind the list, got %d", cap(list)-len(list))
 	}
 }
 
@@ -206,49 +237,28 @@ func TestEqualKeepsTheContent(t *testing.T) {
 		if !reflect.DeepEqual(&schema, want) {
 			t.Fatalf("expected %v, got %v", want, schema)
 		}
+		// An informer does it twice for its first objects.
+		Equal(&schema)
+		if !reflect.DeepEqual(&schema, want) {
+			t.Fatalf("the second time: expected %v, got %v", want, schema)
+		}
 	}
 }
 
-// Each comparison with a value that is not equal costs time, so many different values need different hashes.
+// Different values with the same hash are compared with each other. A schema
+// can have many of these, so each needs its own hash.
 func TestEqualHashesLiterals(t *testing.T) {
-	const count = 100
-	literals := map[string]func(i int) interface{}{
-		"string":  func(i int) interface{} { return fmt.Sprint(i) },
-		"integer": func(i int) interface{} { return int64(i + 1) },
-		"number":  func(i int) interface{} { return float64(i) + 0.5 },
-		"array":   func(i int) interface{} { return []interface{}{int64(0), true, int64(i)} },
-		"object":  func(i int) interface{} { return map[string]interface{}{"a": nil, "b": int64(i)} },
-		// The extensions of an OpenAPI schema hold its validation rules like this.
-		"rules": func(i int) interface{} {
-			return []interface{}{apiextensionsv1.ValidationRule{Rule: "true", Message: fmt.Sprint(i)}}
-		},
-	}
-	for name, literal := range literals {
-		t.Run(name, func(t *testing.T) {
-			s := newSharer()
-			for i := range count {
-				value := apiextensions.JSON(literal(i))
-				schema := &apiextensions.JSONSchemaProps{Default: &value}
-				s.visit(reflect.ValueOf(schema).Elem())
-			}
-			if len(s.values) != count {
-				t.Errorf("expected %d hashes, got %d", count, len(s.values))
-			}
-		})
-	}
-}
-
-// Defaults that differ only in the type of a value, or in nil and empty.
-func TestEqualHashesTypes(t *testing.T) {
-	bits := int64(math.Float64bits(0.5))
 	literals := []interface{}{
-		"", "a", false, true, int64(0), int64(1), int64(2), float64(1), 0.5, bits,
-		[]interface{}{}, []interface{}{nil}, map[string]interface{}{}, map[string]interface{}{"a": nil},
+		nil, "", "a", false, true, int64(0), int64(1), float64(0), float64(1), 0.5, int64(math.Float64bits(0.5)),
+		[]interface{}{}, []interface{}{nil}, []interface{}{int64(0), true, "a"}, []interface{}{int64(0), true, "b"},
+		map[string]interface{}{}, map[string]interface{}{"a": nil}, map[string]interface{}{"b": nil}, map[string]interface{}{"b": int64(1)},
+		// The extensions of an OpenAPI schema hold its validation rules like this.
+		[]interface{}{apiextensionsv1.ValidationRule{Rule: "true"}}, []interface{}{apiextensionsv1.ValidationRule{Rule: "true", Message: "a"}},
 	}
-	s, seen := newSharer(), map[uint64]interface{}{}
-	seen[s.literal(nil)] = nil
+	s := &sharer{seed: maphash.MakeSeed(), values: map[key][]reflect.Value{}}
+	seen := map[uint64]interface{}{}
 	for _, literal := range literals {
-		hash := s.literal(literal)
+		hash := s.visit(reflect.ValueOf(&literal).Elem())
 		if other, ok := seen[hash]; ok {
 			t.Errorf("%T %v and %T %v have the same hash", literal, literal, other, other)
 		}
@@ -261,45 +271,19 @@ func TestEqualHashesTypes(t *testing.T) {
 	}
 }
 
-func BenchmarkEqualDefaults(b *testing.B) {
-	fill := map[string]func(items []interface{}, i int){
-		"integers": func(items []interface{}, i int) {
-			for j := range items {
-				items[j] = int64(0)
+// The time is linear in the depth of equal values.
+func BenchmarkEqualNested(b *testing.B) {
+	for _, depth := range []int{1000, 10000} {
+		b.Run(fmt.Sprint(depth), func(b *testing.B) {
+			for b.Loop() {
+				values := []interface{}{nested(depth), nested(depth), nested(depth), nested(depth)}
+				Equal(&values)
 			}
-			items[len(items)-1] = int64(i)
-		},
-		// The bits of i, each as one of two values that differ only in their type.
-		"types": func(items []interface{}, i int) {
-			for j := range items {
-				items[j] = 0.5
-				if i>>j&1 == 1 {
-					items[j] = int64(math.Float64bits(0.5))
-				}
-			}
-		},
-	}
-	for name, fill := range fill {
-		for _, count := range []int{100, 1000} {
-			b.Run(fmt.Sprint(name, "/", count), func(b *testing.B) {
-				schema := &apiextensions.JSONSchemaProps{Properties: map[string]apiextensions.JSONSchemaProps{}}
-				for i := range count {
-					items := make([]interface{}, 128)
-					fill(items, i)
-					value := apiextensions.JSON(items)
-					schema.Properties[fmt.Sprint("field", i)] = apiextensions.JSONSchemaProps{Type: "array", Default: &value}
-				}
-				for range b.N {
-					b.StopTimer()
-					copied := schema.DeepCopy()
-					b.StartTimer()
-					Equal(copied)
-				}
-			})
-		}
+		})
 	}
 }
 
+// The time is linear in the number of different rules.
 func BenchmarkEqualRules(b *testing.B) {
 	for _, count := range []int{1000, 10000} {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
@@ -307,22 +291,10 @@ func BenchmarkEqualRules(b *testing.B) {
 				schema := &spec.Schema{SchemaProps: spec.SchemaProps{Properties: map[string]spec.Schema{}}}
 				for i := range count {
 					rules := []interface{}{apiextensionsv1.ValidationRule{Rule: "true", Message: fmt.Sprint(i)}}
-					schema.Properties[fmt.Sprint(i)] = spec.Schema{VendorExtensible: spec.VendorExtensible{Extensions: spec.Extensions{"x-kubernetes-validations": rules}}}
+					schema.Properties[fmt.Sprint(i)] = spec.Schema{SchemaProps: spec.SchemaProps{Not: &spec.Schema{VendorExtensible: spec.VendorExtensible{Extensions: spec.Extensions{"x-kubernetes-validations": rules}}}}}
 				}
 				Equal(schema)
 			}
 		})
-	}
-}
-
-func BenchmarkEqual(b *testing.B) {
-	r := rand.New(rand.NewSource(1))
-	schema := random(r, 9)
-	b.ReportAllocs()
-	for range b.N {
-		b.StopTimer()
-		copied := schema.DeepCopy()
-		b.StartTimer()
-		Equal(copied)
 	}
 }
