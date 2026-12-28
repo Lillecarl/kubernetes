@@ -19,9 +19,53 @@ package factory
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"testing"
 	"time"
+
+	noopoteltrace "go.opentelemetry.io/otel/trace/noop"
+
+	"k8s.io/apiserver/pkg/storage/storagebackend"
 )
+
+func TestNewETCD3ClientClosesFailedConnection(t *testing.T) {
+	defer func(timeout time.Duration) { dialTimeout = timeout }(dialTimeout)
+	dialTimeout = 500 * time.Millisecond
+
+	// The server accepts connections, but never answers.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close() //nolint:errcheck
+	closed := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			closed <- err
+			return
+		}
+		defer conn.Close() //nolint:errcheck
+		_, err = io.Copy(io.Discard, conn)
+		closed <- err
+	}()
+
+	if _, err := newETCD3Client(storagebackend.TransportConfig{
+		ServerList:     []string{"http://" + listener.Addr().String()},
+		TracerProvider: noopoteltrace.NewTracerProvider(),
+	}); err == nil {
+		t.Fatal("expected an error")
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the connection is still open")
+	}
+}
 
 func Test_atomicLastError(t *testing.T) {
 	aError := &atomicLastError{err: fmt.Errorf("initial error")}

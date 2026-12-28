@@ -63,12 +63,12 @@ const (
 	// detect a failed etcd server without introducing much overhead.
 	keepaliveTime    = 30 * time.Second
 	keepaliveTimeout = 10 * time.Second
-
-	// dialTimeout is the timeout for failing to establish a connection.
-	// It is set to 20 seconds as times shorter than that will cause TLS connections to fail
-	// on heavily loaded arm64 CPUs (issue #64649)
-	dialTimeout = 20 * time.Second
 )
+
+// dialTimeout is the timeout for failing to establish a connection.
+// It is set to 20 seconds as times shorter than that will cause TLS connections to fail
+// on heavily loaded arm64 CPUs (issue #64649)
+var dialTimeout = 20 * time.Second
 
 // TODO(negz): Stop using a package scoped logger. At the time of writing we're
 // creating an etcd client for each CRD. We need to pass each etcd client a
@@ -356,6 +356,7 @@ var newETCD3Client = func(c storagebackend.TransportConfig) (*kubernetes.Client,
 	}
 
 	if err := blockUntilReady(dialTimeout, kClient); err != nil {
+		_ = kClient.Close()
 		return nil, err
 	}
 
