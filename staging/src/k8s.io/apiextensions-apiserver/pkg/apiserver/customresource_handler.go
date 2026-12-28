@@ -1132,9 +1132,16 @@ func newLazySchemaValidator(schemaProps *apiextensionsv1.JSONSchemaProps) lazySc
 			if err := apiextensionsv1conversion.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(schemaProps, internalSchemaProps, nil); err != nil {
 				return nil, fmt.Errorf("failed to convert CRD validation to internal version: %w", err)
 			}
+			// The conversions refer to values of the CRD, which others read, and
+			// share.Equal may change what is below its argument.
+			internalSchemaProps = internalSchemaProps.DeepCopy()
 		}
-		validator, _, err := apiservervalidation.NewSchemaValidator(internalSchemaProps)
-		return validator, err
+		validator, openAPISchema, err := apiservervalidation.NewSchemaValidator(internalSchemaProps)
+		if err != nil {
+			return nil, err
+		}
+		share.Equal(openAPISchema)
+		return validator, nil
 	})
 }
 

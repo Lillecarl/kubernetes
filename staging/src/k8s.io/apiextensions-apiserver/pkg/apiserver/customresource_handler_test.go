@@ -28,6 +28,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -460,6 +461,27 @@ func TestRouting(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestHandlerSharesSchemas(t *testing.T) {
+	part := apiextensionsv1.JSONSchemaProps{Type: "object", Properties: map[string]apiextensionsv1.JSONSchemaProps{"a": {Type: "string"}}}
+	_, info, _ := newWriteTestHandler(t, map[string]apiextensionsv1.JSONSchemaProps{"first": part, "second": part})
+
+	schemas := info.requestScopes["v1beta1"].Defaulter.(unstructuredDefaulter).structuralSchemas
+	if reflect.ValueOf(schemas["v1beta1"].Properties).Pointer() != reflect.ValueOf(schemas["v1alpha1"].Properties).Pointer() {
+		t.Error("equal properties of two versions are not shared")
+	}
+
+	validator, err := info.validators["v1beta1"]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The validator does not export its schema.
+	properties := reflect.ValueOf(validator).Elem().FieldByName("schema").Elem().FieldByName("Properties")
+	first, second := properties.MapIndex(reflect.ValueOf("first")), properties.MapIndex(reflect.ValueOf("second"))
+	if first.FieldByName("Properties").Pointer() != second.FieldByName("Properties").Pointer() {
+		t.Error("equal properties in the schema of the validator are not shared")
 	}
 }
 
