@@ -522,7 +522,7 @@ func testHandlerConversion(t *testing.T, enableWatchCache bool) {
 
 	storageFor := func(version string) *customresource.REST {
 		t.Helper()
-		_, storage, err := handler.getOrCreateStorageFor(crd.UID, crd.Name, version)
+		_, storage, err := handler.getOrCreateServedStorageFor(crd.UID, crd.Name, version)
 		if err != nil {
 			t.Fatal(err)
 		}

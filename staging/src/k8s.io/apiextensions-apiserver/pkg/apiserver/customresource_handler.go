@@ -94,13 +94,14 @@ type crdHandler struct {
 	versionDiscoveryHandler *versionDiscoveryHandler
 	groupDiscoveryHandler   *groupDiscoveryHandler
 
+	// customStorageLock protects writes to customStorage, the creation of storages, and destroyed.
 	customStorageLock sync.Mutex
 	// customStorage contains a crdStorageMap
 	// atomic.Value has a very good read performance compared to sync.RWMutex
 	// see https://gist.github.com/dim/152e6bf80e1384ea72e17ac717a5000a
 	// which is suited for most read and rarely write cases
 	customStorage atomic.Value
-	// destroyed is set when no storage may be created any more. It is protected by customStorageLock.
+	// destroyed tells that no storage may be created any more.
 	destroyed bool
 
 	crdLister listers.CustomResourceDefinitionLister
@@ -170,7 +171,6 @@ type crdInfo struct {
 // lazyStorage creates the storage of a version for the first request that needs it,
 // because its watch cache holds a copy of every object.
 type lazyStorage struct {
-	// create is called with customStorageLock held, and only while the crdInfo is in the storage map.
 	create  func() (customresource.CustomResourceStorage, error)
 	created atomic.Pointer[customresource.CustomResourceStorage]
 }
@@ -316,7 +316,7 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	terminating := !crd.DeletionTimestamp.IsZero() || apiextensionshelpers.IsCRDConditionTrue(crd, apiextensionsv1.Terminating)
 
-	crdInfo, crdStorage, err := r.getOrCreateStorageFor(crd.UID, crd.Name, requestInfo.APIVersion)
+	crdInfo, crdStorage, err := r.getOrCreateServedStorageFor(crd.UID, crd.Name, requestInfo.APIVersion)
 	if apierrors.IsNotFound(err) {
 		r.delegate.ServeHTTP(w, req)
 		return
@@ -623,70 +623,64 @@ func (r *crdHandler) destroy() {
 // GetCustomResourceListerCollectionDeleter returns the ListerCollectionDeleter of
 // the given crd.
 func (r *crdHandler) GetCustomResourceListerCollectionDeleter(crd *apiextensionsv1.CustomResourceDefinition) (finalizer.ListerCollectionDeleter, error) {
-	_, storage, err := r.getOrCreateStorageFor(crd.UID, crd.Name, "")
+	r.customStorageLock.Lock()
+	defer r.customStorageLock.Unlock()
+	info, err := r.getOrCreateServingInfoFor_locked(crd.UID, crd.Name)
+	if err != nil {
+		return nil, err
+	}
+	storage, err := r.getOrCreateStorage_locked(info, info.storageVersion)
 	if err != nil {
 		return nil, err
 	}
 	return storage.CustomResource, nil
 }
 
-// storageFor returns the storage of a served version, or nil if the version is not served.
-// An empty version selects the storage version, served or not.
-func (i *crdInfo) storageFor(version string) *lazyStorage {
-	if version == "" {
-		return i.storages[i.storageVersion]
-	}
-	if !hasServedCRDVersion(i.spec, version) {
-		return nil
-	}
-	return i.storages[version]
-}
-
-// getOrCreateStorageFor gets the CRD serving info for the given CRD UID, and the storage of the given
-// version. It creates what does not exist yet. An empty version selects the storage version.
-// The storage is nil if the CRD does not serve the version.
-func (r *crdHandler) getOrCreateStorageFor(uid types.UID, name, version string) (*crdInfo, *customresource.CustomResourceStorage, error) {
-	if info, ok := r.customStorage.Load().(crdStorageMap)[uid]; ok {
-		lazy := info.storageFor(version)
-		if lazy == nil {
-			return info, nil, nil
-		}
-		if storage := lazy.created.Load(); storage != nil {
+// getOrCreateServedStorageFor gets the CRD serving info and the storage of the given version for the given CRD UID.
+// It creates them if they do not exist. The storage is nil if the CRD does not serve the version.
+func (r *crdHandler) getOrCreateServedStorageFor(uid types.UID, name, version string) (*crdInfo, *customresource.CustomResourceStorage, error) {
+	if info, ok := r.customStorage.Load().(crdStorageMap)[uid]; ok && hasServedCRDVersion(info.spec, version) {
+		if storage := info.storages[version].created.Load(); storage != nil {
 			return info, storage, nil
 		}
 	}
 
 	r.customStorageLock.Lock()
 	defer r.customStorageLock.Unlock()
-
-	// The lookup and the creation are under one lock. tearDown gets the info after it is
-	// removed from the storage map, and no storage is created after that.
-	info, err := r.getOrCreateServingInfoLocked(uid, name)
+	info, err := r.getOrCreateServingInfoFor_locked(uid, name)
 	if err != nil {
 		return nil, nil, err
 	}
-	lazy := info.storageFor(version)
-	if lazy == nil {
+	if !hasServedCRDVersion(info.spec, version) {
 		return info, nil, nil
 	}
+	storage, err := r.getOrCreateStorage_locked(info, version)
+	return info, storage, err
+}
+
+// getOrCreateStorage_locked gets the storage of a version, and creates it if it does not exist.
+// NOTE: Caller MUST hold r.customStorageLock since it got the info from r.customStorage. Then tearDown,
+// which runs after the info is removed from there, sees every storage.
+func (r *crdHandler) getOrCreateStorage_locked(info *crdInfo, version string) (*customresource.CustomResourceStorage, error) {
+	lazy := info.storages[version]
 	if storage := lazy.created.Load(); storage != nil {
-		return info, storage, nil
+		return storage, nil
 	}
 	if r.destroyed {
-		return nil, nil, errors.New("the server is shutting down")
+		return nil, errors.New("the server is shutting down")
 	}
 	storage, err := lazy.create()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	lazy.created.Store(&storage)
-	return info, &storage, nil
+	return &storage, nil
 }
 
-// getOrCreateServingInfoLocked gets the CRD serving info for the given CRD UID if the key exists in the storage map.
+// getOrCreateServingInfoFor_locked gets the CRD serving info for the given CRD UID if the key exists in the storage map.
 // Otherwise the function fetches the up-to-date CRD using the given CRD name and creates CRD serving info.
-// NOTE: Caller MUST hold r.customStorageLock to write r.customStorage thread-safely.
-func (r *crdHandler) getOrCreateServingInfoLocked(uid types.UID, name string) (*crdInfo, error) {
+// NOTE: Caller MUST hold r.customStorageLock.
+func (r *crdHandler) getOrCreateServingInfoFor_locked(uid types.UID, name string) (*crdInfo, error) {
 	storageMap := r.customStorage.Load().(crdStorageMap)
 	if ret, ok := storageMap[uid]; ok {
 		return ret, nil
@@ -714,7 +708,7 @@ func (r *crdHandler) getOrCreateServingInfoLocked(uid types.UID, name string) (*
 	storages := map[string]*lazyStorage{}
 	statusScopes := map[string]*handlers.RequestScope{}
 	scaleScopes := map[string]*handlers.RequestScope{}
-	// statusResetFields includes all versions.
+	// The status scope of each version needs the reset fields of all versions.
 	statusResetFields := map[fieldpath.APIVersion]*fieldpath.Set{}
 	deprecated := map[string]bool{}
 	warnings := map[string][]string{}
@@ -842,7 +836,7 @@ func (r *crdHandler) getOrCreateServingInfoLocked(uid types.UID, name string) (*
 	}
 
 	for _, v := range crd.Spec.Versions {
-		// Do not construct storage if version is neither served nor stored
+		// Do not prepare storage if version is neither served nor stored
 		if !v.Storage && !v.Served {
 			continue
 		}
