@@ -34,11 +34,11 @@ const (
 	// The examples seem to indicate that it is.
 	defaultQValue = 1.0
 
-	// defaultMinSize is the default minimum size until we enable gzip compression.
+	// DefaultMinSize is the default minimum size until we enable gzip compression.
 	// 1500 bytes is the MTU size for the internet since that is the largest size allowed at the network layer.
 	// If you take a file that is 1300 bytes and compress it to 800 bytes, it’s still transmitted in that same 1500 byte packet regardless, so you’ve gained nothing.
 	// That being the case, you should restrict the gzip compression to files with a size greater than a single packet, 1400 bytes (1.4KB) is a safe value.
-	defaultMinSize = 1400
+	DefaultMinSize = 1400
 )
 
 // gzipWriterPool stores a sync.Pool for the default compression level for reuse of
@@ -98,13 +98,13 @@ func (w *gzipResponseWriter) Write(b []byte) (int, error) {
 		ce    = w.Header().Get(contentEncoding)
 	)
 	// Only continue if they didn't already choose an encoding or a known unhandled content length.
-	if ce == "" && (cl == 0 || cl >= defaultMinSize) {
+	if ce == "" && (cl == 0 || cl >= DefaultMinSize) {
 		// If the current buffer is less than minSize and a Content-Length isn't set, then wait until we have more data.
-		if len(w.buf) < defaultMinSize && cl == 0 {
+		if len(w.buf) < DefaultMinSize && cl == 0 {
 			return len(b), nil
 		}
 		// If the Content-Length is larger than minSize or the current buffer is larger than minSize, then continue.
-		if cl >= defaultMinSize || len(w.buf) >= defaultMinSize {
+		if cl >= DefaultMinSize || len(w.buf) >= DefaultMinSize {
 			// If a Content-Type wasn't specified, infer it from the current buffer.
 			if ct == "" {
 				ct = http.DetectContentType(w.buf)
@@ -261,7 +261,7 @@ func GzipHandler(h http.Handler) http.Handler {
 	return func(h http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Add(vary, acceptEncoding)
-			if acceptsGzip(r) {
+			if AcceptsGzip(r) {
 				gw := &gzipResponseWriter{
 					ResponseWriter: w,
 				}
@@ -281,9 +281,9 @@ func GzipHandler(h http.Handler) http.Handler {
 	}(h)
 }
 
-// acceptsGzip returns true if the given HTTP request indicates that it will
+// AcceptsGzip returns true if the given HTTP request indicates that it will
 // accept a gzipped response.
-func acceptsGzip(r *http.Request) bool {
+func AcceptsGzip(r *http.Request) bool {
 	acceptedEncodings, _ := parseEncodings(r.Header.Get(acceptEncoding))
 	return acceptedEncodings["gzip"] > 0.0
 }
