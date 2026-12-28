@@ -61,7 +61,14 @@ func newSharer() *sharer {
 // equal hashes. Children come first, so a comparison of two values stops at
 // the children that they share.
 func (s *sharer) visit(v reflect.Value) uint64 {
-	if !v.CanSet() || v.IsZero() {
+	if !v.CanSet() {
+		return 0
+	}
+	if v.CanFloat() {
+		// Before IsZero, for which -0 is 0. The hash is all that tells them apart.
+		return math.Float64bits(v.Float())
+	}
+	if v.IsZero() {
 		return 0
 	}
 	switch v.Kind() {
@@ -79,8 +86,6 @@ func (s *sharer) visit(v reflect.Value) uint64 {
 		return uint64(v.Int())
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return v.Uint()
-	case reflect.Float32, reflect.Float64:
-		return math.Float64bits(v.Float())
 	case reflect.Struct:
 		hash := uint64(1)
 		for i := range v.NumField() {
@@ -98,6 +103,8 @@ func (s *sharer) visit(v reflect.Value) uint64 {
 		for i := range v.Len() {
 			hash = s.mix(hash, s.visit(v.Index(i)))
 		}
+		// Without space behind it, an append to one list cannot write into another.
+		v.Set(v.Slice3(0, v.Len(), v.Len()))
 		return s.share(v, hash)
 	case reflect.Map:
 		// Not 0, which is the hash of nil.
@@ -118,9 +125,10 @@ func (s *sharer) visit(v reflect.Value) uint64 {
 	}
 }
 
-// literal returns a hash of a JSON value, such as a default. Without it, a
-// schema with many different defaults compares each of them with all others.
-// The hash covers the type, because 1, true and "" are different values.
+// literal returns a hash of the value of an interface: a JSON value such as a
+// default, or validation rules. A schema can have many different ones, and each
+// is compared with all others that have the same hash. The hash covers the
+// type, because 1, true and "" are different values.
 func (s *sharer) literal(value interface{}) uint64 {
 	switch value := value.(type) {
 	case string:
@@ -146,8 +154,13 @@ func (s *sharer) literal(value interface{}) uint64 {
 			hash += s.mix(maphash.String(s.seed, name), s.literal(item))
 		}
 		return hash
-	default:
+	case nil:
 		return 0
+	default:
+		// The value of an interface cannot be set, a copy can.
+		held := reflect.New(reflect.TypeOf(value)).Elem()
+		held.Set(reflect.ValueOf(value))
+		return s.mix(7, s.visit(held))
 	}
 }
 

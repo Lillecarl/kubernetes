@@ -25,6 +25,8 @@ import (
 
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
+	"k8s.io/kube-openapi/pkg/validation/spec"
 	"k8s.io/utils/ptr"
 )
 
@@ -67,49 +69,111 @@ func TestEqualSharesWhatIsEqual(t *testing.T) {
 	}
 }
 
-// Every field takes part in the comparison, also one that the hash ignores.
-func TestEqualComparesEveryField(t *testing.T) {
-	kind := reflect.TypeFor[apiextensions.JSONSchemaProps]()
-	object := apiextensions.JSON(map[string]interface{}{"a": "b"})
-	values := []reflect.Value{
-		reflect.ValueOf("text"), reflect.ValueOf(true), reflect.ValueOf(ptr.To(true)), reflect.ValueOf(ptr.To("text")),
-		reflect.ValueOf(ptr.To[int64](1)), reflect.ValueOf(ptr.To(1.5)), reflect.ValueOf(&object),
-		reflect.ValueOf([]string{"a"}), reflect.ValueOf([]apiextensions.JSON{object}),
-		reflect.ValueOf([]apiextensions.JSONSchemaProps{{Type: "string"}}),
-		reflect.ValueOf(map[string]apiextensions.JSONSchemaProps{"a": {}}),
-	}
-	for i := range kind.NumField() {
-		changed := reflect.New(kind)
-		field := changed.Elem().Field(i)
-		for _, value := range values {
-			if value.CanConvert(field.Type()) && value.Kind() == field.Kind() {
-				field.Set(value.Convert(field.Type()))
+// fill sets v to a value that is not zero.
+func fill(t *testing.T, v reflect.Value) {
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString("text")
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Int64, reflect.Int:
+		v.SetInt(1)
+	case reflect.Float64:
+		v.SetFloat(1.5)
+	case reflect.Uint8:
+		v.SetUint(1)
+	case reflect.Interface:
+		v.Set(reflect.ValueOf(map[string]interface{}{"a": "b"}))
+	case reflect.Pointer:
+		v.Set(reflect.New(v.Type().Elem()))
+	case reflect.Slice:
+		v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+	case reflect.Map:
+		v.Set(reflect.MakeMap(v.Type()))
+		v.SetMapIndex(reflect.New(v.Type().Key()).Elem(), reflect.New(v.Type().Elem()).Elem())
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if v.Field(i).CanSet() {
+				fill(t, v.Field(i))
 			}
 		}
-		if field.IsZero() {
-			if field.Kind() != reflect.Pointer && field.Kind() != reflect.Map && field.Kind() != reflect.Slice {
-				t.Errorf("no value for field %s", kind.Field(i).Name)
+	default:
+		t.Fatalf("no value for a %v", v.Type())
+	}
+}
+
+// A difference in any field of a schema is kept.
+func TestEqualComparesEveryField(t *testing.T) {
+	for _, schema := range []reflect.Type{
+		reflect.TypeFor[apiextensions.JSONSchemaProps](), reflect.TypeFor[apiextensionsv1.JSONSchemaProps](),
+		reflect.TypeFor[structuralschema.Structural](), reflect.TypeFor[structuralschema.NestedValueValidation](), reflect.TypeFor[spec.Schema](),
+	} {
+		for _, field := range reflect.VisibleFields(schema) {
+			if !field.IsExported() {
 				continue
 			}
-			switch field.Kind() {
-			case reflect.Pointer:
-				field.Set(reflect.New(field.Type().Elem()))
-			case reflect.Map:
-				field.Set(reflect.MakeMap(field.Type()))
-			case reflect.Slice:
-				field.Set(reflect.MakeSlice(field.Type(), 0, 0))
+			values := reflect.New(reflect.SliceOf(reflect.PointerTo(schema)))
+			for range 3 {
+				values.Elem().Set(reflect.Append(values.Elem(), reflect.New(schema)))
+			}
+			zero, first, second := values.Elem().Index(0), values.Elem().Index(1), values.Elem().Index(2)
+			fill(t, first.Elem().FieldByIndex(field.Index))
+			fill(t, second.Elem().FieldByIndex(field.Index))
+			want := reflect.New(schema)
+			fill(t, want.Elem().FieldByIndex(field.Index))
+
+			Equal(values.Interface())
+			if zero.Pointer() == first.Pointer() || !zero.Elem().IsZero() {
+				t.Errorf("%v: a difference in %s is lost", schema, field.Name)
+			}
+			if first.Pointer() != second.Pointer() {
+				t.Errorf("%v: equal %s are not shared", schema, field.Name)
+			}
+			if !reflect.DeepEqual(first.Interface(), want.Interface()) {
+				t.Errorf("%v: expected %v in %s, got %v", schema, want, field.Name, first)
 			}
 		}
-		empty := &apiextensions.JSONSchemaProps{Not: &apiextensions.JSONSchemaProps{}}
-		filled := &apiextensions.JSONSchemaProps{Not: changed.Interface().(*apiextensions.JSONSchemaProps)}
-		want := filled.DeepCopy()
-		Equal(empty, filled)
-		if empty.Not == filled.Not {
-			t.Errorf("a difference in %s is lost", kind.Field(i).Name)
+	}
+}
+
+// Reflection cannot set such a field, so the hash does not cover it.
+func TestEqualComparesUnexportedFields(t *testing.T) {
+	type hidden struct{ value int }
+	values := []*hidden{{1}, {2}, {2}}
+	Equal(&values)
+	if values[0] == values[1] || values[1] != values[2] {
+		t.Errorf("expected only the last two to be shared, got %v", values)
+	}
+}
+
+// 0 and -0 are equal for a comparison, but a client gets one or the other.
+func TestEqualKeepsNegativeZero(t *testing.T) {
+	for range 10 {
+		schemas := map[string]props{}
+		for i := range 8 {
+			minimum := 0.0
+			if i%2 == 1 {
+				minimum = math.Copysign(0, -1)
+			}
+			schemas[fmt.Sprint(i)] = props{Minimum: &minimum}
 		}
-		if !reflect.DeepEqual(filled, want) {
-			t.Errorf("%s: expected %v, got %v", kind.Field(i).Name, want, filled)
+		Equal(&schemas)
+		for name, schema := range schemas {
+			if negative := name == "1" || name == "3" || name == "5" || name == "7"; math.Signbit(*schema.Minimum) != negative {
+				t.Fatalf("the minimum of %s changed its sign", name)
+			}
 		}
+	}
+}
+
+// An append to one list must not write into memory of another.
+func TestEqualSharesNoCapacity(t *testing.T) {
+	list := func() []string { return append(make([]string, 0, 4), "a", "b") }
+	schemas := []props{{Required: list()}, {Required: list()}}
+	Equal(&schemas)
+	first, second := append(schemas[0].Required, "c"), append(schemas[1].Required, "d")
+	if first[2] != "c" || second[2] != "d" {
+		t.Errorf("expected c and d, got %s and %s", first[2], second[2])
 	}
 }
 
@@ -154,6 +218,10 @@ func TestEqualHashesLiterals(t *testing.T) {
 		"number":  func(i int) interface{} { return float64(i) + 0.5 },
 		"array":   func(i int) interface{} { return []interface{}{int64(0), true, int64(i)} },
 		"object":  func(i int) interface{} { return map[string]interface{}{"a": nil, "b": int64(i)} },
+		// The extensions of an OpenAPI schema hold its validation rules like this.
+		"rules": func(i int) interface{} {
+			return []interface{}{apiextensionsv1.ValidationRule{Rule: "true", Message: fmt.Sprint(i)}}
+		},
 	}
 	for name, literal := range literals {
 		t.Run(name, func(t *testing.T) {
@@ -229,6 +297,21 @@ func BenchmarkEqualDefaults(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func BenchmarkEqualRules(b *testing.B) {
+	for _, count := range []int{1000, 10000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			for b.Loop() {
+				schema := &spec.Schema{SchemaProps: spec.SchemaProps{Properties: map[string]spec.Schema{}}}
+				for i := range count {
+					rules := []interface{}{apiextensionsv1.ValidationRule{Rule: "true", Message: fmt.Sprint(i)}}
+					schema.Properties[fmt.Sprint(i)] = spec.Schema{VendorExtensible: spec.VendorExtensible{Extensions: spec.Extensions{"x-kubernetes-validations": rules}}}
+				}
+				Equal(schema)
+			}
+		})
 	}
 }
 
