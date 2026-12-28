@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -57,10 +58,17 @@ type Controller struct {
 
 	openAPIV3Service *handler3.OpenAPIService
 
-	// serialized specs per version and per CRD name. A parsed spec takes several
-	// times the memory.
+	// specs per version and per CRD name
 	lock             sync.Mutex
-	specsByGVandName map[schema.GroupVersion]map[string][]byte
+	specsByGVandName map[schema.GroupVersion]map[string]crdSpec
+}
+
+// crdSpec is the spec of one version of a CRD.
+type crdSpec struct {
+	// json is the serialized spec. A parsed spec takes far more memory.
+	json []byte
+	// schemas are the names of the schemas that only this CRD defines.
+	schemas []string
 }
 
 // NewController creates a new Controller with input CustomResourceDefinition informer
@@ -72,7 +80,7 @@ func NewController(crdInformer informers.CustomResourceDefinitionInformer) *Cont
 			workqueue.DefaultTypedControllerRateLimiter[string](),
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "crd_openapi_v3_controller"},
 		),
-		specsByGVandName: map[schema.GroupVersion]map[string][]byte{},
+		specsByGVandName: map[schema.GroupVersion]map[string]crdSpec{},
 	}
 
 	crdInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -199,9 +207,18 @@ func (c *Controller) updateGroupVersion(gv schema.GroupVersion) error {
 		return nil
 	}
 
+	schemaNames := sets.New[string]()
 	specs := make([][]byte, 0, len(c.specsByGVandName[gv]))
 	for _, name := range slices.Sorted(maps.Keys(c.specsByGVandName[gv])) {
-		specs = append(specs, c.specsByGVandName[gv][name])
+		spec := c.specsByGVandName[gv][name]
+		for _, schemaName := range spec.schemas {
+			if schemaNames.Has(schemaName) {
+				// The published spec stays.
+				return fmt.Errorf("failed to merge specs: more than one CRD defines schema %s", schemaName)
+			}
+			schemaNames.Insert(schemaName)
+		}
+		specs = append(specs, spec.json)
 	}
 
 	// Merge on the first request: at startup this is called for each CRD.
@@ -212,7 +229,7 @@ func (c *Controller) updateGroupVersion(gv schema.GroupVersion) error {
 	return nil
 }
 
-func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition, name, versionName string, v3 []byte) error {
+func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition, name, versionName string, v3 crdSpec) error {
 	gv := schema.GroupVersion{
 		Group:   crd.Spec.Group,
 		Version: versionName,
@@ -222,12 +239,12 @@ func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition
 	reason := "update"
 	if !ok {
 		reason = "add"
-		c.specsByGVandName[gv] = map[string][]byte{}
+		c.specsByGVandName[gv] = map[string]crdSpec{}
 	}
 
 	oldSpec, ok := c.specsByGVandName[gv][name]
 	if ok {
-		if bytes.Equal(oldSpec, v3) {
+		if bytes.Equal(oldSpec.json, v3.json) {
 			// no changes to CRD
 			return nil
 		}
@@ -251,7 +268,7 @@ func (c *Controller) buildV3Spec(crd *apiextensionsv1.CustomResourceDefinition, 
 		return err
 	}
 
-	c.updateCRDSpec(crd, name, versionName, serialized)
+	c.updateCRDSpec(crd, name, versionName, crdSpec{json: serialized, schemas: builder.OwnSchemasV3(v3)})
 	return nil
 }
 
