@@ -93,13 +93,15 @@ func (s *sharer) visit(v reflect.Value) uint64 {
 		if v.Type().Elem().Kind() == reflect.Uint8 {
 			return s.share(v, maphash.Bytes(s.seed, v.Bytes()))
 		}
-		hash := uint64(v.Len())
+		// Not 0, which is the hash of nil.
+		hash := uint64(v.Len()) + 1
 		for i := range v.Len() {
 			hash = s.mix(hash, s.visit(v.Index(i)))
 		}
 		return s.share(v, hash)
 	case reflect.Map:
-		hash := uint64(v.Len())
+		// Not 0, which is the hash of nil.
+		hash := uint64(v.Len()) + 1
 		name, value := reflect.New(v.Type().Key()).Elem(), reflect.New(v.Type().Elem()).Elem()
 		for entries := v.MapRange(); entries.Next(); {
 			name.SetIterKey(entries)
@@ -118,27 +120,28 @@ func (s *sharer) visit(v reflect.Value) uint64 {
 
 // literal returns a hash of a JSON value, such as a default. Without it, a
 // schema with many different defaults compares each of them with all others.
+// The hash covers the type, because 1, true and "" are different values.
 func (s *sharer) literal(value interface{}) uint64 {
 	switch value := value.(type) {
 	case string:
-		return maphash.String(s.seed, value)
+		return s.mix(1, maphash.String(s.seed, value))
 	case bool:
 		if value {
-			return 2
+			return s.mix(2, 1)
 		}
-		return 1
+		return s.mix(2, 0)
 	case int64:
-		return uint64(value)
+		return s.mix(3, uint64(value))
 	case float64:
-		return math.Float64bits(value)
+		return s.mix(4, math.Float64bits(value))
 	case []interface{}:
-		hash := uint64(len(value))
+		hash := s.mix(5, uint64(len(value)))
 		for _, item := range value {
 			hash = s.mix(hash, s.literal(item))
 		}
 		return hash
 	case map[string]interface{}:
-		hash := uint64(len(value))
+		hash := s.mix(6, uint64(len(value)))
 		for name, item := range value {
 			hash += s.mix(maphash.String(s.seed, name), s.literal(item))
 		}
