@@ -203,7 +203,8 @@ func (s *Downloader) downloadJSON(handler http.Handler, etag string, gzip bool) 
 		// Gracefully skip 404, assuming the server won't provide any spec
 		return compressed.Document{}, "", http.StatusNotFound, nil
 	case http.StatusOK:
-		if writer.Header().Get("Content-Encoding") == "gzip" {
+		// Nobody asks a remote server for gzip: its content can be very large.
+		if gzip && writer.Header().Get("Content-Encoding") == "gzip" {
 			// The buffer of the writer grows in steps and can be larger than its content.
 			if json, err = compressed.FromGzip(bytes.Clone(writer.Data())); err != nil {
 				return compressed.Document{}, "", 0, err
