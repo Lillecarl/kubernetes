@@ -642,8 +642,8 @@ func (i *crdInfo) storageFor(version string) *lazyStorage {
 	return i.storages[version]
 }
 
-// getOrCreateStorageFor gets the CRD serving info like getOrCreateServingInfoFor, and the storage
-// of the given version of it, which it creates if needed. An empty version selects the storage version.
+// getOrCreateStorageFor gets the CRD serving info for the given CRD UID, and the storage of the given
+// version. It creates what does not exist yet. An empty version selects the storage version.
 // The storage is nil if the CRD does not serve the version.
 func (r *crdHandler) getOrCreateStorageFor(uid types.UID, name, version string) (*crdInfo, *customresource.CustomResourceStorage, error) {
 	if info, ok := r.customStorage.Load().(crdStorageMap)[uid]; ok {
