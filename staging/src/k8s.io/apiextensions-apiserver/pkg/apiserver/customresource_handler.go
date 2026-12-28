@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -65,6 +66,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/managedfields"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	utilwaitgroup "k8s.io/apimachinery/pkg/util/waitgroup"
 	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/apiserver/pkg/admission"
@@ -146,22 +148,65 @@ type crdInfo struct {
 	// Warnings per version
 	warnings map[string][]string
 
-	// Storage per version
-	storages map[string]customresource.CustomResourceStorage
-
-	// Request scope per version
-	requestScopes map[string]*handlers.RequestScope
-
-	// Scale scope per version
-	scaleRequestScopes map[string]*handlers.RequestScope
-
-	// Status scope per version
-	statusRequestScopes map[string]*handlers.RequestScope
+	// Storage and request scopes per version
+	versions map[string]*lazyVersion
 
 	// storageVersion is the CRD version used when storing the object in etcd.
 	storageVersion string
 
 	waitGroup *utilwaitgroup.SafeWaitGroup
+}
+
+// versionInfo serves one version of a custom resource.
+type versionInfo struct {
+	storage            customresource.CustomResourceStorage
+	requestScope       *handlers.RequestScope
+	scaleRequestScope  *handlers.RequestScope
+	statusRequestScope *handlers.RequestScope
+}
+
+// lazyVersion builds the versionInfo of a version at the first request for that
+// version. The storage has a watch cache with a copy of every object.
+type lazyVersion struct {
+	info atomic.Pointer[versionInfo]
+
+	// lock protects the fields below, and is held during the build.
+	lock      sync.Mutex
+	build     func() (*versionInfo, error)
+	destroyed bool
+}
+
+func (v *lazyVersion) get() (*versionInfo, error) {
+	if info := v.info.Load(); info != nil {
+		return info, nil
+	}
+	v.lock.Lock()
+	defer v.lock.Unlock()
+	if info := v.info.Load(); info != nil {
+		return info, nil
+	}
+	info, err := v.build()
+	if err != nil {
+		return nil, err
+	}
+	if v.destroyed {
+		// A request that started before the CRD changed gets here late.
+		info.storage.CustomResource.DestroyFunc()
+	}
+	v.build = nil
+	v.info.Store(info)
+	return info, nil
+}
+
+// destroy stops the storage. It can be called more than once.
+func (v *lazyVersion) destroy() {
+	v.lock.Lock()
+	defer v.lock.Unlock()
+	v.destroyed = true
+	if info := v.info.Load(); info != nil {
+		// destroy only the main storage. Those for the subresources share cacher and etcd clients.
+		info.storage.CustomResource.DestroyFunc()
+	}
 }
 
 // crdStorageMap goes from customresourcedefinition to its storage
@@ -316,6 +361,16 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	versionInfo, err := crdInfo.versions[requestInfo.APIVersion].get()
+	if err != nil {
+		utilruntime.HandleError(err)
+		responsewriters.ErrorNegotiated(
+			apierrors.NewInternalError(fmt.Errorf("error resolving resource")),
+			Codecs, schema.GroupVersion{Group: requestInfo.APIGroup, Version: requestInfo.APIVersion}, w, req,
+		)
+		return
+	}
+
 	deprecated := crdInfo.deprecated[requestInfo.APIVersion]
 	for _, w := range crdInfo.warnings[requestInfo.APIVersion] {
 		warning.AddWarning(req.Context(), "", w)
@@ -346,11 +401,11 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	switch {
 	case subresource == "status" && subresources != nil && subresources.Status != nil:
-		handlerFunc = r.serveStatus(w, req, requestInfo, crdInfo, terminating, supportedTypes)
+		handlerFunc = r.serveStatus(w, req, requestInfo, versionInfo, terminating, supportedTypes)
 	case subresource == "scale" && subresources != nil && subresources.Scale != nil:
-		handlerFunc = r.serveScale(w, req, requestInfo, crdInfo, terminating, supportedTypes)
+		handlerFunc = r.serveScale(w, req, requestInfo, versionInfo, terminating, supportedTypes)
 	case len(subresource) == 0:
-		handlerFunc = r.serveResource(w, req, requestInfo, crdInfo, crd, terminating, supportedTypes)
+		handlerFunc = r.serveResource(w, req, requestInfo, versionInfo, crd, terminating, supportedTypes)
 	default:
 		responsewriters.ErrorNegotiated(
 			apierrors.NewNotFound(schema.GroupResource{Group: requestInfo.APIGroup, Resource: requestInfo.Resource}, requestInfo.Name),
@@ -366,9 +421,9 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-func (r *crdHandler) serveResource(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, crdInfo *crdInfo, crd *apiextensionsv1.CustomResourceDefinition, terminating bool, supportedTypes []string) http.HandlerFunc {
-	requestScope := crdInfo.requestScopes[requestInfo.APIVersion]
-	storage := crdInfo.storages[requestInfo.APIVersion].CustomResource
+func (r *crdHandler) serveResource(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, versionInfo *versionInfo, crd *apiextensionsv1.CustomResourceDefinition, terminating bool, supportedTypes []string) http.HandlerFunc {
+	requestScope := versionInfo.requestScope
+	storage := versionInfo.storage.CustomResource
 
 	switch requestInfo.Verb {
 	case "get":
@@ -416,9 +471,9 @@ func (r *crdHandler) serveResource(w http.ResponseWriter, req *http.Request, req
 	}
 }
 
-func (r *crdHandler) serveStatus(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, crdInfo *crdInfo, terminating bool, supportedTypes []string) http.HandlerFunc {
-	requestScope := crdInfo.statusRequestScopes[requestInfo.APIVersion]
-	storage := crdInfo.storages[requestInfo.APIVersion].Status
+func (r *crdHandler) serveStatus(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, versionInfo *versionInfo, terminating bool, supportedTypes []string) http.HandlerFunc {
+	requestScope := versionInfo.statusRequestScope
+	storage := versionInfo.storage.Status
 
 	switch requestInfo.Verb {
 	case "get":
@@ -436,9 +491,9 @@ func (r *crdHandler) serveStatus(w http.ResponseWriter, req *http.Request, reque
 	}
 }
 
-func (r *crdHandler) serveScale(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, crdInfo *crdInfo, terminating bool, supportedTypes []string) http.HandlerFunc {
-	requestScope := crdInfo.scaleRequestScopes[requestInfo.APIVersion]
-	storage := crdInfo.storages[requestInfo.APIVersion].Scale
+func (r *crdHandler) serveScale(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, versionInfo *versionInfo, terminating bool, supportedTypes []string) http.HandlerFunc {
+	requestScope := versionInfo.scaleRequestScope
+	storage := versionInfo.storage.Scale
 
 	switch requestInfo.Verb {
 	case "get":
@@ -579,9 +634,8 @@ func (r *crdHandler) tearDown(oldInfo *crdInfo) {
 	case <-requestsDrained:
 	}
 
-	for _, storage := range oldInfo.storages {
-		// destroy only the main storage. Those for the subresources share cacher and etcd clients.
-		storage.CustomResource.DestroyFunc()
+	for _, version := range oldInfo.versions {
+		version.destroy()
 	}
 }
 
@@ -593,11 +647,11 @@ func (r *crdHandler) destroy() {
 
 	storageMap := r.customStorage.Load().(crdStorageMap)
 	for _, crdInfo := range storageMap {
-		for _, storage := range crdInfo.storages {
+		for _, version := range crdInfo.versions {
 			// DestroyFunc have to be implemented in idempotent way,
 			// so the potential race with r.tearDown() (being called
 			// from a goroutine) is safe.
-			storage.CustomResource.DestroyFunc()
+			version.destroy()
 		}
 	}
 }
@@ -609,7 +663,11 @@ func (r *crdHandler) GetCustomResourceListerCollectionDeleter(crd *apiextensions
 	if err != nil {
 		return nil, err
 	}
-	return info.storages[info.storageVersion].CustomResource, nil
+	version, err := info.versions[info.storageVersion].get()
+	if err != nil {
+		return nil, err
+	}
+	return version.storage.CustomResource, nil
 }
 
 // getOrCreateServingInfoFor gets the CRD serving info for the given CRD UID if the key exists in the storage map.
@@ -641,11 +699,9 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 		return nil, err
 	}
 
-	// Scope/Storages per version.
-	requestScopes := map[string]*handlers.RequestScope{}
-	storages := map[string]customresource.CustomResourceStorage{}
-	statusScopes := map[string]*handlers.RequestScope{}
-	scaleScopes := map[string]*handlers.RequestScope{}
+	versions := map[string]*lazyVersion{}
+	// statusResetFields is complete before a version is built.
+	statusResetFields := map[fieldpath.APIVersion]*fieldpath.Set{}
 	deprecated := map[string]bool{}
 	warnings := map[string][]string{}
 
@@ -853,188 +909,223 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 
 		listKind := schema.GroupVersionKind{Group: crd.Spec.Group, Version: v.Name, Kind: crd.Status.AcceptedNames.ListKind}
 
-		storages[v.Name], err = customresource.NewStorage(
-			resource.GroupResource(),
-			singularResource.GroupResource(),
+		strategy := customresource.NewStrategy(
+			typer,
+			crd.Spec.Scope == apiextensionsv1.NamespaceScoped,
 			kind,
-			listKind,
-			customresource.NewStrategy(
-				typer,
-				crd.Spec.Scope == apiextensionsv1.NamespaceScoped,
+			validator,
+			statusValidator,
+			structuralSchemas[v.Name],
+			statusSpec,
+			scaleSpec,
+			v.SelectableFields,
+		)
+		if statusSpec != nil {
+			maps.Copy(statusResetFields, customresource.NewStatusStrategy(strategy).GetResetFields())
+		}
+
+		versions[v.Name] = &lazyVersion{build: func() (*versionInfo, error) {
+			storage, err := customresource.NewStorage(
+				resource.GroupResource(),
+				singularResource.GroupResource(),
 				kind,
-				validator,
-				statusValidator,
-				structuralSchemas[v.Name],
-				statusSpec,
-				scaleSpec,
-				v.SelectableFields,
-			),
-			crdConversionRESTOptionsGetter{
-				RESTOptionsGetter:     r.restOptionsGetter,
-				converter:             safeConverter,
-				decoderVersion:        schema.GroupVersion{Group: crd.Spec.Group, Version: v.Name},
-				encoderVersion:        schema.GroupVersion{Group: crd.Spec.Group, Version: storageVersion},
-				structuralSchemas:     structuralSchemas,
-				structuralSchemaGK:    kind.GroupKind(),
-				preserveUnknownFields: crd.Spec.PreserveUnknownFields,
-			},
-			crd.Status.AcceptedNames.Categories,
-			table,
-			replicasPathInCustomResource,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		clusterScoped := crd.Spec.Scope == apiextensionsv1.ClusterScoped
-
-		// CRDs explicitly do not support protobuf, but some objects returned by the API server do
-		negotiatedSerializer := unstructuredNegotiatedSerializer{
-			typer:                 typer,
-			creator:               creator,
-			converter:             safeConverter,
-			structuralSchemas:     structuralSchemas,
-			structuralSchemaGK:    kind.GroupKind(),
-			preserveUnknownFields: crd.Spec.PreserveUnknownFields,
-			supportedMediaTypes: []runtime.SerializerInfo{
-				{
-					MediaType:        "application/json",
-					MediaTypeType:    "application",
-					MediaTypeSubType: "json",
-					EncodesAsText:    true,
-					Serializer:       json.NewSerializerWithOptions(json.DefaultMetaFactory, creator, typer, json.SerializerOptions{StreamingCollectionsEncoding: true}),
-					PrettySerializer: json.NewSerializerWithOptions(json.DefaultMetaFactory, creator, typer, json.SerializerOptions{Pretty: true}),
-					StrictSerializer: json.NewSerializerWithOptions(json.DefaultMetaFactory, creator, typer, json.SerializerOptions{
-						Strict:                       true,
-						StreamingCollectionsEncoding: true,
-					}),
-					StreamSerializer: &runtime.StreamSerializerInfo{
-						EncodesAsText: true,
-						Serializer:    json.NewSerializerWithOptions(json.DefaultMetaFactory, creator, typer, json.SerializerOptions{}),
-						Framer:        json.Framer,
-					},
+				listKind,
+				strategy,
+				crdConversionRESTOptionsGetter{
+					RESTOptionsGetter:     r.restOptionsGetter,
+					converter:             safeConverter,
+					decoderVersion:        schema.GroupVersion{Group: crd.Spec.Group, Version: v.Name},
+					encoderVersion:        schema.GroupVersion{Group: crd.Spec.Group, Version: storageVersion},
+					structuralSchemas:     structuralSchemas,
+					structuralSchemaGK:    kind.GroupKind(),
+					preserveUnknownFields: crd.Spec.PreserveUnknownFields,
 				},
-				{
-					MediaType:        "application/yaml",
-					MediaTypeType:    "application",
-					MediaTypeSubType: "yaml",
-					EncodesAsText:    true,
-					Serializer:       json.NewSerializerWithOptions(json.DefaultMetaFactory, creator, typer, json.SerializerOptions{Yaml: true}),
-					StrictSerializer: json.NewSerializerWithOptions(json.DefaultMetaFactory, creator, typer, json.SerializerOptions{
-						Yaml:   true,
-						Strict: true,
-					}),
-				},
-				{
-					MediaType:        "application/vnd.kubernetes.protobuf",
-					MediaTypeType:    "application",
-					MediaTypeSubType: "vnd.kubernetes.protobuf",
-					Serializer: protobuf.NewSerializerWithOptions(creator, typer, protobuf.SerializerOptions{
-						StreamingCollectionsEncoding: true,
-					}),
-					StreamSerializer: &runtime.StreamSerializerInfo{
-						Serializer: protobuf.NewRawSerializer(creator, typer),
-						Framer:     protobuf.LengthDelimitedFramer,
-					},
-				},
-			},
-		}
-
-		if utilfeature.DefaultFeatureGate.Enabled(features.CBORServingAndStorage) {
-			negotiatedSerializer.supportedMediaTypes = append(negotiatedSerializer.supportedMediaTypes, cbor.NewSerializerInfo(creator, typer))
-		}
-
-		var standardSerializers []runtime.SerializerInfo
-		for _, s := range negotiatedSerializer.SupportedMediaTypes() {
-			if s.MediaType == runtime.ContentTypeProtobuf {
-				continue
-			}
-			standardSerializers = append(standardSerializers, s)
-		}
-
-		reqScope := handlers.RequestScope{
-			Namer: handlers.ContextBasedNaming{
-				Namer:         meta.NewAccessor(),
-				ClusterScoped: clusterScoped,
-			},
-			Serializer:          negotiatedSerializer,
-			ParameterCodec:      parameterCodec,
-			StandardSerializers: standardSerializers,
-
-			Creater:         creator,
-			Convertor:       safeConverter,
-			Defaulter:       unstructuredDefaulter{parameterScheme, structuralSchemas, kind.GroupKind()},
-			Typer:           typer,
-			UnsafeConvertor: unsafeConverter,
-
-			EquivalentResourceMapper: equivalentResourceRegistry,
-
-			Resource: schema.GroupVersionResource{Group: crd.Spec.Group, Version: v.Name, Resource: crd.Status.AcceptedNames.Plural},
-			Kind:     kind,
-
-			// a handler for a specific group-version of a custom resource uses that version as the in-memory representation
-			HubGroupVersion: kind.GroupVersion(),
-
-			MetaGroupVersion: metav1.SchemeGroupVersion,
-
-			TableConvertor: storages[v.Name].CustomResource,
-
-			Authorizer: r.authorizer,
-
-			MaxRequestBodyBytes: r.maxRequestBodyBytes,
-		}
-
-		resetFields := storages[v.Name].CustomResource.GetResetFields()
-		reqScope, err = scopeWithFieldManager(
-			typeConverter,
-			reqScope,
-			resetFields,
-			"",
-		)
-		if err != nil {
-			return nil, err
-		}
-		requestScopes[v.Name] = &reqScope
-
-		scaleColumns, err := getScaleColumnsForVersion(crd, v.Name)
-		if err != nil {
-			return nil, fmt.Errorf("the server could not properly serve the CR scale subresource columns %w", err)
-		}
-		scaleTable, _ := tableconvertor.New(scaleColumns)
-
-		// override scale subresource values
-		// shallow copy
-		scaleScope := *requestScopes[v.Name]
-		scaleConverter := scale.NewScaleConverter()
-		scaleScope.Subresource = "scale"
-		opts := []serializer.CodecFactoryOptionsMutator{
-			serializer.WithStreamingCollectionEncodingToJSON(),
-			serializer.WithStreamingCollectionEncodingToProtobuf(),
-		}
-		if utilfeature.DefaultFeatureGate.Enabled(features.CBORServingAndStorage) {
-			opts = append(opts, serializer.WithSerializer(cbor.NewSerializerInfo))
-		}
-		scaleScope.Serializer = serializer.NewCodecFactory(scaleConverter.Scheme(), opts...)
-		scaleScope.Kind = autoscalingv1.SchemeGroupVersion.WithKind("Scale")
-		scaleScope.Namer = handlers.ContextBasedNaming{
-			Namer:         meta.NewAccessor(),
-			ClusterScoped: clusterScoped,
-		}
-		scaleScope.TableConvertor = scaleTable
-
-		if subresources != nil && subresources.Scale != nil {
-			scaleScope, err = scopeWithFieldManager(
-				typeConverter,
-				scaleScope,
-				nil,
-				"scale",
+				crd.Status.AcceptedNames.Categories,
+				table,
+				replicasPathInCustomResource,
 			)
 			if err != nil {
 				return nil, err
 			}
-		}
 
-		scaleScopes[v.Name] = &scaleScope
+			clusterScoped := crd.Spec.Scope == apiextensionsv1.ClusterScoped
+
+			// CRDs explicitly do not support protobuf, but some objects returned by the API server do
+			negotiatedSerializer := unstructuredNegotiatedSerializer{
+				typer:                 typer,
+				creator:               creator,
+				converter:             safeConverter,
+				structuralSchemas:     structuralSchemas,
+				structuralSchemaGK:    kind.GroupKind(),
+				preserveUnknownFields: crd.Spec.PreserveUnknownFields,
+				supportedMediaTypes: []runtime.SerializerInfo{
+					{
+						MediaType:        "application/json",
+						MediaTypeType:    "application",
+						MediaTypeSubType: "json",
+						EncodesAsText:    true,
+						Serializer:       json.NewSerializerWithOptions(json.DefaultMetaFactory, creator, typer, json.SerializerOptions{StreamingCollectionsEncoding: true}),
+						PrettySerializer: json.NewSerializerWithOptions(json.DefaultMetaFactory, creator, typer, json.SerializerOptions{Pretty: true}),
+						StrictSerializer: json.NewSerializerWithOptions(json.DefaultMetaFactory, creator, typer, json.SerializerOptions{
+							Strict:                       true,
+							StreamingCollectionsEncoding: true,
+						}),
+						StreamSerializer: &runtime.StreamSerializerInfo{
+							EncodesAsText: true,
+							Serializer:    json.NewSerializerWithOptions(json.DefaultMetaFactory, creator, typer, json.SerializerOptions{}),
+							Framer:        json.Framer,
+						},
+					},
+					{
+						MediaType:        "application/yaml",
+						MediaTypeType:    "application",
+						MediaTypeSubType: "yaml",
+						EncodesAsText:    true,
+						Serializer:       json.NewSerializerWithOptions(json.DefaultMetaFactory, creator, typer, json.SerializerOptions{Yaml: true}),
+						StrictSerializer: json.NewSerializerWithOptions(json.DefaultMetaFactory, creator, typer, json.SerializerOptions{
+							Yaml:   true,
+							Strict: true,
+						}),
+					},
+					{
+						MediaType:        "application/vnd.kubernetes.protobuf",
+						MediaTypeType:    "application",
+						MediaTypeSubType: "vnd.kubernetes.protobuf",
+						Serializer: protobuf.NewSerializerWithOptions(creator, typer, protobuf.SerializerOptions{
+							StreamingCollectionsEncoding: true,
+						}),
+						StreamSerializer: &runtime.StreamSerializerInfo{
+							Serializer: protobuf.NewRawSerializer(creator, typer),
+							Framer:     protobuf.LengthDelimitedFramer,
+						},
+					},
+				},
+			}
+
+			if utilfeature.DefaultFeatureGate.Enabled(features.CBORServingAndStorage) {
+				negotiatedSerializer.supportedMediaTypes = append(negotiatedSerializer.supportedMediaTypes, cbor.NewSerializerInfo(creator, typer))
+			}
+
+			var standardSerializers []runtime.SerializerInfo
+			for _, s := range negotiatedSerializer.SupportedMediaTypes() {
+				if s.MediaType == runtime.ContentTypeProtobuf {
+					continue
+				}
+				standardSerializers = append(standardSerializers, s)
+			}
+
+			reqScope := handlers.RequestScope{
+				Namer: handlers.ContextBasedNaming{
+					Namer:         meta.NewAccessor(),
+					ClusterScoped: clusterScoped,
+				},
+				Serializer:          negotiatedSerializer,
+				ParameterCodec:      parameterCodec,
+				StandardSerializers: standardSerializers,
+
+				Creater:         creator,
+				Convertor:       safeConverter,
+				Defaulter:       unstructuredDefaulter{parameterScheme, structuralSchemas, kind.GroupKind()},
+				Typer:           typer,
+				UnsafeConvertor: unsafeConverter,
+
+				EquivalentResourceMapper: equivalentResourceRegistry,
+
+				Resource: schema.GroupVersionResource{Group: crd.Spec.Group, Version: v.Name, Resource: crd.Status.AcceptedNames.Plural},
+				Kind:     kind,
+
+				// a handler for a specific group-version of a custom resource uses that version as the in-memory representation
+				HubGroupVersion: kind.GroupVersion(),
+
+				MetaGroupVersion: metav1.SchemeGroupVersion,
+
+				TableConvertor: storage.CustomResource,
+
+				Authorizer: r.authorizer,
+
+				MaxRequestBodyBytes: r.maxRequestBodyBytes,
+			}
+
+			resetFields := storage.CustomResource.GetResetFields()
+			reqScope, err = scopeWithFieldManager(
+				typeConverter,
+				reqScope,
+				resetFields,
+				"",
+			)
+			if err != nil {
+				return nil, err
+			}
+
+			scaleColumns, err := getScaleColumnsForVersion(crd, v.Name)
+			if err != nil {
+				return nil, fmt.Errorf("the server could not properly serve the CR scale subresource columns %w", err)
+			}
+			scaleTable, _ := tableconvertor.New(scaleColumns)
+
+			// override scale subresource values
+			// shallow copy
+			scaleScope := reqScope
+			scaleConverter := scale.NewScaleConverter()
+			scaleScope.Subresource = "scale"
+			opts := []serializer.CodecFactoryOptionsMutator{
+				serializer.WithStreamingCollectionEncodingToJSON(),
+				serializer.WithStreamingCollectionEncodingToProtobuf(),
+			}
+			if utilfeature.DefaultFeatureGate.Enabled(features.CBORServingAndStorage) {
+				opts = append(opts, serializer.WithSerializer(cbor.NewSerializerInfo))
+			}
+			scaleScope.Serializer = serializer.NewCodecFactory(scaleConverter.Scheme(), opts...)
+			scaleScope.Kind = autoscalingv1.SchemeGroupVersion.WithKind("Scale")
+			scaleScope.Namer = handlers.ContextBasedNaming{
+				Namer:         meta.NewAccessor(),
+				ClusterScoped: clusterScoped,
+			}
+			scaleScope.TableConvertor = scaleTable
+
+			if subresources != nil && subresources.Scale != nil {
+				scaleScope, err = scopeWithFieldManager(
+					typeConverter,
+					scaleScope,
+					nil,
+					"scale",
+				)
+				if err != nil {
+					return nil, err
+				}
+			}
+
+			statusScope := reqScope
+			statusScope.Subresource = "status"
+			statusScope.Namer = handlers.ContextBasedNaming{
+				Namer:         meta.NewAccessor(),
+				ClusterScoped: clusterScoped,
+			}
+			if subresources != nil && subresources.Status != nil {
+				statusScope, err = scopeWithFieldManager(
+					typeConverter,
+					statusScope,
+					statusResetFields,
+					"status",
+				)
+				if err != nil {
+					return nil, err
+				}
+			}
+
+			// The watch cache fills in the background. A client that comes too early is
+			// told to try again after a second, which is much longer than a fill.
+			_ = wait.PollUntilContextTimeout(context.Background(), 5*time.Millisecond, time.Second, true, func(context.Context) (bool, error) {
+				return storage.CustomResource.ReadinessCheck() == nil, nil
+			})
+
+			return &versionInfo{
+				storage:            storage,
+				requestScope:       &reqScope,
+				scaleRequestScope:  &scaleScope,
+				statusRequestScope: &statusScope,
+			}, nil
+		}}
 
 		if v.Deprecated {
 			deprecated[v.Name] = true
@@ -1046,23 +1137,14 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 		}
 	}
 
-	statusResetFields := getStatusResetFields(crd, storages)
-	statusScopes, err = setStatusScope(crd, requestScopes, typeConverter, statusResetFields, statusScopes)
-	if err != nil {
-		return nil, err
-	}
-
 	ret := &crdInfo{
-		spec:                &crd.Spec,
-		acceptedNames:       &crd.Status.AcceptedNames,
-		storages:            storages,
-		requestScopes:       requestScopes,
-		scaleRequestScopes:  scaleScopes,
-		statusRequestScopes: statusScopes,
-		deprecated:          deprecated,
-		warnings:            warnings,
-		storageVersion:      storageVersion,
-		waitGroup:           &utilwaitgroup.SafeWaitGroup{},
+		spec:           &crd.Spec,
+		acceptedNames:  &crd.Status.AcceptedNames,
+		versions:       versions,
+		deprecated:     deprecated,
+		warnings:       warnings,
+		storageVersion: storageVersion,
+		waitGroup:      &utilwaitgroup.SafeWaitGroup{},
 	}
 
 	// Copy because we cannot write to storageMap without a race
@@ -1073,57 +1155,6 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 	r.customStorage.Store(storageMap2)
 
 	return ret, nil
-}
-
-// getStatusResetFields returns the reset fields which include all versions for the status subresource of the CRD.
-func getStatusResetFields(crd *apiextensionsv1.CustomResourceDefinition, storages map[string]customresource.CustomResourceStorage) map[fieldpath.APIVersion]*fieldpath.Set {
-	var statusResetFields = make(map[fieldpath.APIVersion]*fieldpath.Set)
-	for _, value := range crd.Spec.Versions {
-		if storages[value.Name].Status == nil {
-			continue
-		}
-		resetField := storages[value.Name].Status.GetResetFields()
-		for apiVersion, set := range resetField {
-			statusResetFields[apiVersion] = set
-		}
-	}
-	return statusResetFields
-}
-
-// setStatusScope sets the status scope for each version of the CRD.
-func setStatusScope(crd *apiextensionsv1.CustomResourceDefinition, requestScopes map[string]*handlers.RequestScope, typeConverter managedfields.TypeConverter, resetFields map[fieldpath.APIVersion]*fieldpath.Set, statusScopes map[string]*handlers.RequestScope) (map[string]*handlers.RequestScope, error) {
-	for _, v := range crd.Spec.Versions {
-		clusterScoped := crd.Spec.Scope == apiextensionsv1.ClusterScoped
-		if requestScopes[v.Name] == nil {
-			continue
-		}
-		statusScope := *requestScopes[v.Name]
-		statusScope.Subresource = "status"
-		statusScope.Namer = handlers.ContextBasedNaming{
-			Namer:         meta.NewAccessor(),
-			ClusterScoped: clusterScoped,
-		}
-
-		subresources, err := apiextensionshelpers.GetSubresourcesForVersion(crd, v.Name)
-		if err != nil {
-			utilruntime.HandleError(err)
-			return nil, fmt.Errorf("the server could not properly serve the CR subresources")
-		}
-		if subresources != nil && subresources.Status != nil {
-			statusScope, err = scopeWithFieldManager(
-				typeConverter,
-				statusScope,
-				resetFields,
-				"status",
-			)
-			if err != nil {
-				return nil, err
-			}
-		}
-		statusScopes[v.Name] = &statusScope
-	}
-	return statusScopes, nil
-
 }
 
 func scopeWithFieldManager(typeConverter managedfields.TypeConverter, reqScope handlers.RequestScope, resetFields map[fieldpath.APIVersion]*fieldpath.Set, subresource string) (handlers.RequestScope, error) {
