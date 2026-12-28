@@ -1115,7 +1115,6 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 }
 
 // newLazySchemaValidator returns a validator that is built at the first write.
-// It takes several times the memory of the schema.
 func newLazySchemaValidator(schemaProps *apiextensionsv1.JSONSchemaProps) lazySchemaValidator {
 	return sync.OnceValues(func() (apiservervalidation.SchemaValidator, error) {
 		var internalSchemaProps *apiextensionsinternal.JSONSchemaProps
