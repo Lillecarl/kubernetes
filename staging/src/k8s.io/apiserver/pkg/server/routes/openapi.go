@@ -59,7 +59,7 @@ func (oa OpenAPI) InstallV2(c *restful.Container, mux *mux.PathRecorderMux) (*ha
 			return nil, "", err
 		}
 		spec.Definitions = handler.PruneDefaults(spec.Definitions)
-		if err := normalizeOperationExtensions(spec); err != nil {
+		if err := normalizeOperationGVKs(spec); err != nil {
 			klog.Errorf("Failed to build OpenAPI v2 spec: %v", err)
 			return nil, "", err
 		}
@@ -71,12 +71,13 @@ func (oa OpenAPI) InstallV2(c *restful.Container, mux *mux.PathRecorderMux) (*ha
 	return openAPIVersionedService, source
 }
 
-// normalizeOperationExtensions converts the extensions of operations to the
-// types that parsing their JSON gives. The value of
-// x-kubernetes-group-version-kind is a struct, whose members are serialized in
-// the order of its fields. kube-aggregator copies the paths of the served JSON
-// without parsing them, and expects the members sorted by name.
-func normalizeOperationExtensions(s *spec.Swagger) error {
+// normalizeOperationGVKs converts x-kubernetes-group-version-kind of operations
+// to the type that parsing its JSON gives. The value is a struct, whose members
+// are serialized in the order of its fields. kube-aggregator copies the paths of
+// the served JSON without parsing them, and expects the members sorted by name.
+// Other extensions stay as they are: a parsed number is a float64.
+func normalizeOperationGVKs(s *spec.Swagger) error {
+	const extensionGVK = "x-kubernetes-group-version-kind"
 	if s.Paths == nil {
 		return nil
 	}
@@ -85,20 +86,19 @@ func normalizeOperationExtensions(s *spec.Swagger) error {
 			if op == nil {
 				continue
 			}
-			for k, v := range op.Extensions {
-				if _, ok := v.(string); ok {
-					continue
-				}
-				data, err := json.Marshal(v)
-				if err != nil {
-					return fmt.Errorf("invalid extension %s: %w", k, err)
-				}
-				var normalized interface{}
-				if err := json.Unmarshal(data, &normalized); err != nil {
-					return fmt.Errorf("invalid extension %s: %w", k, err)
-				}
-				op.Extensions[k] = normalized
+			gvk, ok := op.Extensions[extensionGVK]
+			if !ok {
+				continue
 			}
+			data, err := json.Marshal(gvk)
+			if err != nil {
+				return fmt.Errorf("invalid extension %s: %w", extensionGVK, err)
+			}
+			var normalized interface{}
+			if err := json.Unmarshal(data, &normalized); err != nil {
+				return fmt.Errorf("invalid extension %s: %w", extensionGVK, err)
+			}
+			op.Extensions[extensionGVK] = normalized
 		}
 	}
 	return nil

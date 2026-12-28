@@ -91,6 +91,9 @@ func (d *cacheableDownloader) get() ([]byte, string, error) {
 			if json, err = filterJSON(json, d.pathPrefixes); err != nil {
 				return nil, "", err
 			}
+		} else if _, err := aggregator.ParseRawSpec(json); err != nil {
+			// The caller keeps the last valid spec.
+			return nil, "", err
 		}
 		d.etag = etag
 		d.json = json

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"runtime"
 	"testing"
 
@@ -141,10 +142,38 @@ func TestServedSpecEqualsParsedMerge(t *testing.T) {
 	t.Run("changed local spec", check)
 
 	// A remote server can send its members in any order and with whitespace.
-	remote.json = bytes.ReplaceAll(remote.json, []byte(`"type":"string","description"`), []byte(`"type" : "string", "description"`))
-	remote.json = bytes.ReplaceAll(remote.json, []byte(`"$ref":"#/`), []byte(`"$ref" : "#\/`))
+	for pattern, replacement := range map[string]string{
+		`("description":"Field[^"]*"),("type":"string")`: `$2 , $1`,
+		`"\$ref":"#/`: `"$$ref" : "#\/`,
+	} {
+		changed := regexp.MustCompile(pattern).ReplaceAll(remote.json, []byte(replacement))
+		if bytes.Equal(changed, remote.json) {
+			t.Fatalf("%s is not in the spec", pattern)
+		}
+		remote.json = changed
+	}
 	remote.etag = `"remote changed"`
 	t.Run("remote spec in another form", check)
+}
+
+func TestInvalidLocalSpecKeepsLastValid(t *testing.T) {
+	static := &jsonHandler{kindsJSON(t, "static", 3, "Meta"), `"static"`}
+	crds := &jsonHandler{kindsJSON(t, "crds", 3, "Meta"), `"valid"`}
+	mux := http.NewServeMux()
+	buildAndRegisterSpecAggregator([]http.Handler{static, crds}, mux)
+	valid := getJSON(t, mux)
+
+	crds.json, crds.etag = crds.json[:len(crds.json)/2], `"invalid"`
+	for range 2 {
+		if got := getJSON(t, mux); !bytes.Equal(got, valid) {
+			t.Errorf("expected the last valid spec\ngot %s", got)
+		}
+	}
+
+	crds.json, crds.etag = kindsJSON(t, "crds", 5, "Meta"), `"valid again"`
+	if got := getJSON(t, mux); !bytes.Contains(got, []byte("crds.Kind4")) {
+		t.Errorf("the new valid spec is not served\ngot %s", got)
+	}
 }
 
 // BenchmarkLocalSpecChange measures a request after the spec of one of two
