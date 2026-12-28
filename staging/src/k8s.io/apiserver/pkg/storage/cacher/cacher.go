@@ -295,7 +295,7 @@ type Cacher struct {
 	// See: https://golang.org/pkg/sync/atomic/ for more information
 	incomingHWM storage.HighWaterMark
 	// Incoming events that should be dispatched to watchers.
-	incoming chan watchCacheEvent
+	incoming chan *watchCacheEvent
 
 	resourcePrefix string
 
@@ -451,7 +451,7 @@ func NewCacherFromConfig(config Config) (*Cacher, error) {
 			indexWatchers: make(map[string]watchersMap),
 		},
 		// TODO: Figure out the correct value for the buffer size.
-		incoming:              make(chan watchCacheEvent, 100),
+		incoming:              make(chan *watchCacheEvent, 100),
 		dispatchTimeoutBudget: newTimeBudget(),
 		// We need to (potentially) stop both:
 		// - wait.Until go-routine
@@ -1251,7 +1251,7 @@ func (c *Cacher) processEvent(event *watchCacheEvent) {
 		// Monitor if this gets backed up, and how much.
 		klog.V(1).Infof("cacher (%v): %v objects queued in incoming channel.", c.groupResource.String(), curLen)
 	}
-	c.incoming <- *event
+	c.incoming <- event
 }
 
 func (c *Cacher) dispatchEvents() {
@@ -1278,10 +1278,12 @@ func (c *Cacher) dispatchEvents() {
 	}
 	for {
 		select {
-		case event, ok := <-c.incoming:
+		case received, ok := <-c.incoming:
 			if !ok {
 				return
 			}
+			// The watch cache keeps the received event, and dispatching changes its objects.
+			event := *received
 			// Don't dispatch bookmarks coming from the storage layer.
 			// They can be very frequent (even to the level of subseconds)
 			// to allow efficient watch resumption on kube-apiserver restarts,
