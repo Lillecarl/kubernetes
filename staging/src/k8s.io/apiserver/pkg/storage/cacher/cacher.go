@@ -1282,7 +1282,8 @@ func (c *Cacher) dispatchEvents() {
 			if !ok {
 				return
 			}
-			// The watch cache keeps the received event, and dispatching changes its objects.
+			// The history of the watch cache has the received event, and other
+			// watchers read it there. Copy it before its timeline changes.
 			event := *received
 			// Don't dispatch bookmarks coming from the storage layer.
 			// They can be very frequent (even to the level of subseconds)
