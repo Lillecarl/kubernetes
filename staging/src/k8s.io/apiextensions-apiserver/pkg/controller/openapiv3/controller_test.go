@@ -168,3 +168,22 @@ func TestSyncRepeatsFailedBuild(t *testing.T) {
 		t.Error("the spec was not built again after an error")
 	}
 }
+
+func TestSyncRemovesVersionWhileAnotherFails(t *testing.T) {
+	env := newTestEnv(t)
+	first := newWidgets("uid", 1, "widget-first")
+	v2 := *first.Spec.Versions[0].DeepCopy()
+	v2.Name, v2.Storage = "v2", false
+	first.Spec.Versions = append(first.Spec.Versions, v2)
+	env.set(t, first)
+
+	second := newWidgets("uid", 2, "widget-invalid")
+	second.Spec.Versions[0].Schema.OpenAPIV3Schema.Default = &apiextensionsv1.JSON{Raw: []byte("{")}
+	env.set(t, second)
+	if !strings.Contains(env.published(widgetsPath), "widget-first") {
+		t.Error("the last valid spec of v1 is not published")
+	}
+	if env.published("/openapi/v3/apis/example.com/v2") != "" {
+		t.Error("the removed v2 is still published")
+	}
+}
