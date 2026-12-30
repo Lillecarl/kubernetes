@@ -28,6 +28,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -837,6 +838,33 @@ unknown: foo`
 		})
 	}
 
+}
+
+// Every decode of a custom resource coerces it, so it must not serialize and parse the managed fields.
+func TestCoerceKeepsFieldsV1(t *testing.T) {
+	set := map[string]interface{}{"f:spec": map[string]interface{}{"f:num": map[string]interface{}{}}}
+	u := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "stable.example.com/v1beta1",
+		"kind":       "MultiVersion",
+		"metadata": map[string]interface{}{"name": "a", "managedFields": []interface{}{
+			map[string]interface{}{"manager": "m", "operation": "Update", "fieldsV1": set},
+		}},
+	}}
+	want := u.DeepCopy()
+	coercer := unstructuredSchemaCoercer{
+		structuralSchemas:  map[string]*structuralschema.Structural{"v1beta1": {Generic: structuralschema.Generic{Type: "object"}}},
+		structuralSchemaGK: schema.GroupKind{Group: "stable.example.com", Kind: "MultiVersion"},
+	}
+	if _, err := coercer.apply(u); err != nil {
+		t.Fatal(err)
+	}
+	entry := u.Object["metadata"].(map[string]interface{})["managedFields"].([]interface{})[0].(map[string]interface{})
+	if reflect.ValueOf(entry["fieldsV1"]).Pointer() != reflect.ValueOf(set).Pointer() {
+		t.Error("fieldsV1 was serialized and parsed")
+	}
+	if !reflect.DeepEqual(u, want) {
+		t.Errorf("expected %v, got %v", want, u)
+	}
 }
 
 type dummyAdmissionImpl struct{}
