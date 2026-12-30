@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"testing"
 
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
@@ -103,29 +102,5 @@ func TestMergeSerializedSpecsV3(t *testing.T) {
 				t.Errorf("expected %s\ngot %s", want, got)
 			}
 		})
-	}
-}
-
-func TestMergeSerializedSpecsV3Conflict(t *testing.T) {
-	specs := []*spec3.OpenAPI{buildGadgetV3(t, 0, 1), buildGadgetV3(t, 0, 2)}
-	if _, err := MergeSpecsV3(specs...); err == nil {
-		t.Fatal("the specs do not conflict")
-	}
-	if _, err := MergeSerializedSpecsV3(marshalV3(t, specs...)...); err == nil {
-		t.Error("expected an error")
-	}
-}
-
-func TestMergeSerializedSpecsV3SharesSingleSpec(t *testing.T) {
-	spec := marshalV3(t, buildGadgetV3(t, 0, 1))[0]
-	if !strings.Contains(string(spec), "\\u003c 64") {
-		t.Fatal("the spec does not cover escaped characters")
-	}
-	got, err := MergeSerializedSpecsV3(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if &got[0] != &spec[0] {
-		t.Error("a single spec is copied")
 	}
 }

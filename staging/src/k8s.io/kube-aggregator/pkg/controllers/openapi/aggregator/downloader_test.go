@@ -130,7 +130,7 @@ func TestDownloadAcceptsGzipOnlyIfAsked(t *testing.T) {
 		w.Write(body.Bytes())
 	})
 
-	if _, _, err := NewCacheableDownloader("local", &Downloader{}, always).Get(); err != nil {
+	if _, _, err := newLocalDownloader("local", &Downloader{}, always).Get(); err != nil {
 		t.Errorf("a local server: %v", err)
 	}
 	if _, _, err := NewCacheableDownloader("remote", &Downloader{}, always, "/apis/g/v1/").Get(); err == nil {

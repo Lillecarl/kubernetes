@@ -87,24 +87,12 @@ func createSpecCache(crd *apiextensionsv1.CustomResourceDefinition, staticSpecSo
 			// This should never happen, but return the err if it does.
 			return compressed.Document{}, "", err
 		}
-		mergeSpec := &spec.Swagger{}
-		for _, v := range crd.Spec.Versions {
-			if !v.Served {
-				continue
-			}
-			s, err := builder.BuildOpenAPIV2(crd, v.Name, builder.Options{
-				V2: true,
-			})
-			// Defaults must be pruned here for CRDs to cleanly merge with the static
-			// spec that already has defaults pruned
-			if err != nil {
-				return compressed.Document{}, "", err
-			}
-			s.Definitions = handler.PruneDefaults(s.Definitions)
-			mergeSpec, err = builder.MergeSpecs(mergeSpec, s)
-			if err != nil {
-				return compressed.Document{}, "", err
-			}
+		mergeSpec, err := buildMergedVersionSpec(crd)
+		if err != nil {
+			// The result is an empty spec and not an error: an error makes
+			// each request build it again, and merge the specs of all CRDs.
+			klog.Errorf("Failed to build the OpenAPI v2 spec of CRD %s: %v", crd.Name, err)
+			return compressed.Document{}, generateCRDHash(crd), nil
 		}
 		staticSpec, _, err := staticSpecSource.Get()
 		if err != nil {
@@ -117,6 +105,29 @@ func createSpecCache(crd *apiextensionsv1.CustomResourceDefinition, staticSpecSo
 		return compressed.New(serialized), generateCRDHash(crd), nil
 	}, &s.crdCache)
 	return &s
+}
+
+func buildMergedVersionSpec(crd *apiextensionsv1.CustomResourceDefinition) (*spec.Swagger, error) {
+	mergeSpec := &spec.Swagger{}
+	for _, v := range crd.Spec.Versions {
+		if !v.Served {
+			continue
+		}
+		s, err := builder.BuildOpenAPIV2(crd, v.Name, builder.Options{
+			V2: true,
+		})
+		// Defaults must be pruned here for CRDs to cleanly merge with the static
+		// spec that already has defaults pruned
+		if err != nil {
+			return nil, err
+		}
+		s.Definitions = handler.PruneDefaults(s.Definitions)
+		mergeSpec, err = builder.MergeSpecs(mergeSpec, s)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return mergeSpec, nil
 }
 
 // NewController creates a new Controller with input CustomResourceDefinition informer
@@ -261,13 +272,13 @@ func (c *Controller) sync(name string) error {
 func (c *Controller) updateSpecLocked() {
 	specList := make([]cached.Value[compressed.Document], 0, len(c.specsByName))
 	for crd := range c.specsByName {
-		specList = append(specList, skipFailed(crd, c.specsByName[crd].mergedVersionSpec))
+		specList = append(specList, c.specsByName[crd].mergedVersionSpec)
 	}
 
 	cache := cached.MergeList(func(results []cached.Result[compressed.Document]) (compressed.Document, string, error) {
 		localCRDSpec := make([][]byte, 0, len(results))
 		for k := range results {
-			if results[k].Etag != "" {
+			if results[k].Err == nil && !results[k].Value.IsZero() {
 				serialized, err := results[k].Value.Bytes()
 				if err != nil {
 					return compressed.Document{}, "", fmt.Errorf("failed to read a spec: %w", err)
@@ -289,19 +300,6 @@ func (c *Controller) updateSpecLocked() {
 		return compressed.New(mergedSpec), uuid.New().String(), nil
 	}, specList)
 	c.openAPIService.UpdateDocumentLazy(cache)
-}
-
-// skipFailed replaces an error of the source by an empty etag. MergeList merges
-// again at each request while a source has an error.
-func skipFailed(crd string, source cached.Value[compressed.Document]) cached.Value[compressed.Document] {
-	return cached.Func(func() (compressed.Document, string, error) {
-		serialized, etag, err := source.Get()
-		if err != nil {
-			klog.Warningf("The OpenAPI v2 spec has no CRD %s: %v", crd, err)
-			return compressed.Document{}, "", nil
-		}
-		return serialized, etag, nil
-	})
 }
 
 func (c *Controller) addCustomResourceDefinition(obj interface{}) {

@@ -20,16 +20,19 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"runtime"
+	"slices"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
 	"k8s.io/kube-openapi/pkg/aggregator"
 	"k8s.io/kube-openapi/pkg/cached"
+	"k8s.io/kube-openapi/pkg/handler"
 	"k8s.io/kube-openapi/pkg/validation/spec"
 )
 
@@ -259,20 +262,70 @@ func TestDownloadOfRemoteSpec(t *testing.T) {
 }
 
 func TestOnlyLocalServersAreAskedForGzip(t *testing.T) {
-	for _, prefixes := range [][]string{nil, {"/apis/g/v1/"}} {
-		var got string
-		downloader := NewDownloader()
-		d := NewCacheableDownloader("name", &downloader, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			got = r.Header.Get("Accept-Encoding")
-			w.Write(kindsJSON(t, "g", 1, "Meta"))
-		}), prefixes...)
-		if _, _, err := d.Get(); err != nil {
+	var got string
+	server := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Accept-Encoding")
+		w.Write(kindsJSON(t, "g", 1, "Meta"))
+	})
+	downloader := NewDownloader()
+	for _, tc := range []struct {
+		d    CacheableDownloader
+		want string
+	}{
+		{newLocalDownloader("local", &downloader, server), "gzip"},
+		{NewCacheableDownloader("remote", &downloader, server, "/apis/g/v1/"), ""},
+	} {
+		if _, _, err := tc.d.Get(); err != nil {
 			t.Fatal(err)
 		}
-		if local := prefixes == nil; (got == "gzip") != local {
-			t.Errorf("local %v: asked for %q", local, got)
+		if got != tc.want {
+			t.Errorf("expected Accept-Encoding %q, got %q", tc.want, got)
 		}
 	}
+}
+
+func TestLocalOpenAPIService(t *testing.T) {
+	delegate := http.NewServeMux()
+	service := handler.NewOpenAPIService(parseJSON(t, kindsJSON(t, "first", 20, "Meta")))
+	service.RegisterOpenAPIVersionedService("/openapi/v2", delegate)
+	var responses []string
+	recorded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recorder := httptest.NewRecorder()
+		delegate.ServeHTTP(recorder, r)
+		responses = append(responses, fmt.Sprint(recorder.Code, recorder.Header().Get("Content-Encoding")))
+		maps.Copy(w.Header(), recorder.Header())
+		w.WriteHeader(recorder.Code)
+		w.Write(recorder.Body.Bytes())
+	})
+	mux := http.NewServeMux()
+	buildAndRegisterSpecAggregator([]http.Handler{recorded}, mux)
+
+	expectPath(t, parseJSON(t, getJSON(t, mux)), "/apis/first/v1/kind19")
+	responses = nil
+	getJSON(t, mux)
+	service.UpdateSpec(parseJSON(t, kindsJSON(t, "second", 20, "Meta")))
+	expectPath(t, parseJSON(t, getJSON(t, mux)), "/apis/second/v1/kind19")
+	if expected := []string{"304", "200gzip"}; !slices.Equal(responses, expected) {
+		t.Errorf("expected the responses %q, got %q", expected, responses)
+	}
+}
+
+func TestFailedDownloadKeepsLastSpec(t *testing.T) {
+	mux := http.NewServeMux()
+	s := buildAndRegisterSpecAggregator(nil, mux)
+	server := &jsonHandler{kindsJSON(t, "g", 1, "Meta"), `"valid"`}
+	if err := s.AddUpdateAPIService(newAPIService("g", "v1"), server); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateAPIServiceSpec("v1.g"); err != nil {
+		t.Fatal(err)
+	}
+	// Nobody requests the merged spec here.
+	server.json, server.etag = []byte(`{`), `"invalid"`
+	if err := s.UpdateAPIServiceSpec("v1.g"); err == nil {
+		t.Fatal("expected an error")
+	}
+	expectPath(t, parseJSON(t, getJSON(t, mux)), "/apis/g/v1/kind0")
 }
 
 // BenchmarkLocalSpecChange measures a request after the spec of one of two

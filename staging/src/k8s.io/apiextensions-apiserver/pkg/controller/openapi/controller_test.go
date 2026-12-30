@@ -18,7 +18,6 @@ package openapi
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,7 +30,6 @@ import (
 	"k8s.io/apiextensions-api/pkg/client/informers/externalversions"
 	"k8s.io/kube-openapi/pkg/aggregator"
 	"k8s.io/kube-openapi/pkg/cached"
-	"k8s.io/kube-openapi/pkg/compressed"
 	"k8s.io/kube-openapi/pkg/handler"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -58,37 +56,50 @@ func TestBasicAddRemove(t *testing.T) {
 	env.expectNoPath(s, "/apis/stable.example.com/v1/coolfoos")
 }
 
-func TestFailedCRDDoesNotRepeatMerge(t *testing.T) {
+func TestFailedBuildDoesNotRepeatMerge(t *testing.T) {
 	merges := 0
 	static, err := aggregator.ParseRawSpec([]byte(`{"swagger":"2.0","paths":{"/static":{}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
+	staticSource := cached.Func(func() (*aggregator.RawSpec, string, error) {
+		merges++
+		return static, "static", nil
+	})
 	env := &testEnv{t: t, mux: http.NewServeMux()}
 	service := handler.NewOpenAPIService(&spec.Swagger{})
 	service.RegisterOpenAPIVersionedService("/openapi/v2", env.mux)
+
+	failing := coolFooCRD.DeepCopy()
+	failing.Spec.Versions[0].Schema = &v1.CustomResourceValidation{OpenAPIV3Schema: &v1.JSONSchemaProps{
+		Type: "object", Default: &v1.JSON{Raw: []byte("{")},
+	}}
 	c := &Controller{
-		openAPIService: service,
-		staticSpecSource: cached.Func(func() (*aggregator.RawSpec, string, error) {
-			merges++
-			return static, "static", nil
-		}),
+		openAPIService:   service,
+		staticSpecSource: staticSource,
 		specsByName: map[string]*specCache{
-			"valid": {mergedVersionSpec: cached.Static(compressed.New([]byte(`{"swagger":"2.0","paths":{"/valid":{}}}`)), "valid")},
-			"failed": {mergedVersionSpec: cached.Func(func() (compressed.Document, string, error) {
-				return compressed.Document{}, "", errors.New("failed")
-			})},
+			"valid":   createSpecCache(coolBarCRD, staticSource),
+			"failing": createSpecCache(failing, staticSource),
 		},
 	}
 	c.updateSpecLocked()
-	for range 3 {
+	fetch := func() *spec.Swagger {
 		s := env.fetchOpenAPIOrDie()
 		env.expectPath(s, "/static")
-		env.expectPath(s, "/valid")
+		env.expectPath(s, "/apis/stable.example.com/v1/coolbars")
+		return s
 	}
-	if merges != 1 {
-		t.Errorf("expected one merge, got %d", merges)
+	env.expectNoPath(fetch(), "/apis/stable.example.com/v1/coolfoos")
+	before := merges
+	fetch()
+	if merges != before {
+		t.Error("a request without a change merged the specs again")
 	}
+
+	solved := coolFooCRD.DeepCopy()
+	solved.Generation = 2
+	c.specsByName["failing"].update(solved)
+	env.expectPath(fetch(), "/apis/stable.example.com/v1/coolfoos")
 }
 
 func TestTwoCRDsSameGroup(t *testing.T) {
