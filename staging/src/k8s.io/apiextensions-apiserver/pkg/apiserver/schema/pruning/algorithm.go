@@ -73,11 +73,14 @@ func prune(x interface{}, s *structuralschema.Structural, opts *structuralschema
 			}
 			return
 		}
+		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
+		var prop structuralschema.Structural
+		var ok bool
 		for k, v := range x {
 			if s.XEmbeddedResource && metaFields[k] {
 				continue
 			}
-			prop, ok := s.Properties[k]
+			prop, ok = s.Properties[k]
 			if ok {
 				opts.AppendKey(k)
 				prune(v, &prop, opts)
@@ -123,11 +126,14 @@ func skipPrune(x interface{}, s *structuralschema.Structural, opts *structuralsc
 
 	switch x := x.(type) {
 	case map[string]interface{}:
+		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
+		var prop structuralschema.Structural
+		var ok bool
 		for k, v := range x {
 			if s.XEmbeddedResource && metaFields[k] {
 				continue
 			}
-			if prop, ok := s.Properties[k]; ok {
+			if prop, ok = s.Properties[k]; ok {
 				opts.AppendKey(k)
 				prune(v, &prop, opts)
 				opts.ParentPath = opts.ParentPath[:origPathLen]

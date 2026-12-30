@@ -64,6 +64,9 @@ func TestPruneNonNullableNullsWithoutDefaults(t *testing.T) {
 				},
 			},
 		}, `[{"a":null},{"b":null},{"c":null},{},{"e":null}]`},
+		{"unknown fields beside known fields", `{"a":null,"b":null,"c":null,"d":null,"u":null,"v":null,"w":null,"x":null,"y":null,"z":null}`, &structuralschema.Structural{
+			Properties: map[string]structuralschema.Structural{"a": {}, "b": {}, "c": {}, "d": {}},
+		}, `{"u":null,"v":null,"w":null,"x":null,"y":null,"z":null}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

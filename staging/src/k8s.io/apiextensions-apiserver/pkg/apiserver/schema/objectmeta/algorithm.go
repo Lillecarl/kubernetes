@@ -85,6 +85,9 @@ func (c *coercer) coerce(pth *field.Path, x interface{}, s *structuralschema.Str
 	}()
 	switch x := x.(type) {
 	case map[string]interface{}:
+		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
+		var prop structuralschema.Structural
+		var ok bool
 		for k, v := range x {
 			if s.XEmbeddedResource {
 				switch k {
@@ -116,7 +119,7 @@ func (c *coercer) coerce(pth *field.Path, x interface{}, s *structuralschema.Str
 					}
 				}
 			}
-			prop, ok := s.Properties[k]
+			prop, ok = s.Properties[k]
 			if ok {
 				opts.AppendKey(k)
 				if err := c.coerce(pth.Child(k), v, &prop, opts); err != nil {

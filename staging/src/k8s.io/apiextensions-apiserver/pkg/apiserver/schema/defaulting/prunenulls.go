@@ -22,13 +22,14 @@ func isNonNullableNonDefaultableNull(x interface{}, s *structuralschema.Structur
 	return x == nil && s != nil && s.Generic.Nullable == false && s.Default.Object == nil
 }
 
-func getSchemaForField(field string, s *structuralschema.Structural) *structuralschema.Structural {
+// getSchemaForField returns the schema of the field, which is a copy in prop if it is a property.
+func getSchemaForField(field string, s, prop *structuralschema.Structural) *structuralschema.Structural {
 	if s == nil {
 		return nil
 	}
-	schema, ok := s.Properties[field]
-	if ok {
-		return &schema
+	var ok bool
+	if *prop, ok = s.Properties[field]; ok {
+		return prop
 	}
 	if s.AdditionalProperties != nil {
 		return s.AdditionalProperties.Structural
@@ -44,8 +45,10 @@ func getSchemaForField(field string, s *structuralschema.Structural) *structural
 func PruneNonNullableNullsWithoutDefaults(x interface{}, s *structuralschema.Structural) {
 	switch x := x.(type) {
 	case map[string]interface{}:
+		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
+		var prop structuralschema.Structural
 		for k, v := range x {
-			schema := getSchemaForField(k, s)
+			schema := getSchemaForField(k, s, &prop)
 			if isNonNullableNonDefaultableNull(v, schema) {
 				delete(x, k)
 			} else {

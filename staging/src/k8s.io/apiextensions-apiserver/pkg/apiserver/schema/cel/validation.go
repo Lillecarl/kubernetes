@@ -855,12 +855,14 @@ func (s *Validator) validateMap(ctx context.Context, fldPath *field.Path, obj, o
 		}
 	}
 	if s.Properties != nil {
+		// Not in the loop: see TestRulesWalkDoesNotAllocatePerField.
+		var sub Validator
 		for _, k := range s.sortedPropertyKeys {
 			v, ok := obj[k]
 			if !ok {
 				continue
 			}
-			sub := s.Properties[k]
+			sub = s.Properties[k]
 			var oldV interface{}
 			if correlatable {
 				oldV = oldObj[k] // +k8s:verify-mutation:reason=clone

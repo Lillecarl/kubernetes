@@ -60,8 +60,11 @@ func validate(ctx context.Context, pth *field.Path, x interface{}, s *structural
 			allErrs = append(allErrs, validateEmbeddedResource(ctx, pth, x, s)...)
 		}
 
+		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
+		var prop structuralschema.Structural
+		var ok bool
 		for k, v := range x {
-			prop, ok := s.Properties[k]
+			prop, ok = s.Properties[k]
 			if ok {
 				allErrs = append(allErrs, validate(ctx, pth.Child(k), v, &prop)...)
 			} else if s.AdditionalProperties != nil {

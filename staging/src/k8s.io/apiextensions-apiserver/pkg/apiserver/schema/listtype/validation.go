@@ -38,9 +38,12 @@ func ValidateListSetsAndMaps(fldPath *field.Path, s *schema.Structural, obj map[
 		}
 	}
 	if s.Properties != nil {
+		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
+		var prop schema.Structural
+		var ok bool
 		for k, v := range obj {
-			if sub, ok := s.Properties[k]; ok {
-				errs = append(errs, validationListSetAndMaps(fldPath.Child(k), &sub, v)...)
+			if prop, ok = s.Properties[k]; ok {
+				errs = append(errs, validationListSetAndMaps(fldPath.Child(k), &prop, v)...)
 			}
 		}
 	}
