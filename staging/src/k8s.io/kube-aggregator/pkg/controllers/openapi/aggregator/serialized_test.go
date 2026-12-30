@@ -264,6 +264,16 @@ func TestDownloadOfRemoteSpec(t *testing.T) {
 	}
 }
 
+func TestLargeIntegersOfLocalSpec(t *testing.T) {
+	const enum = `"enum":[9007199254740993,9007199254740992]`
+	local := &jsonHandler{[]byte(`{"swagger":"2.0","paths":{"/a":{}},"definitions":{"A":{"type":"integer",` + enum + `}}}`), `"one"`}
+	mux := http.NewServeMux()
+	buildAndRegisterSpecAggregator([]http.Handler{local}, mux)
+	if got := getJSON(t, mux); !bytes.Contains(got, []byte(enum)) {
+		t.Errorf("the integers changed: %s", got)
+	}
+}
+
 func TestFailedDownloadKeepsLastSpec(t *testing.T) {
 	mux := http.NewServeMux()
 	s := buildAndRegisterSpecAggregator(nil, mux)
