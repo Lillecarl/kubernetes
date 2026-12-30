@@ -128,6 +128,11 @@ type crdHandler struct {
 	// of TypeMeta and ObjectMeta
 	staticOpenAPISpec map[string]*spec.Schema
 
+	// typeConverterLock lets one type converter be built at a time. After a
+	// start, controllers can write to every CRD at once, and a build needs a lot
+	// of memory for a short time.
+	typeConverterLock sync.Mutex
+
 	// The limit on the request size that would be accepted and decoded in a write request
 	// 0 means no limit.
 	maxRequestBodyBytes int64
@@ -157,6 +162,9 @@ type crdInfo struct {
 
 	// Status scope per version
 	statusRequestScopes map[string]*handlers.RequestScope
+
+	// typeConverter tracks the managed fields of writes in all versions.
+	typeConverter lazyTypeConverter
 
 	// storageVersion is the CRD version used when storing the object in etcd.
 	storageVersion string
@@ -359,11 +367,38 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if handlerFunc != nil {
+		switch requestInfo.Verb {
+		case "create", "update", "patch":
+			handlerFunc = withWriteParts(handlerFunc, crdInfo, requestInfo)
+		}
 		handlerFunc = metrics.InstrumentHandlerFunc(verb, requestInfo.APIGroup, requestInfo.APIVersion, resource, subresource, scope, metrics.APIServerComponent, deprecated, "", handlerFunc)
 		handler := genericfilters.WithWaitGroup(handlerFunc, longRunningFilter, crdInfo.waitGroup)
 		handler.ServeHTTP(w, req)
 		return
 	}
+}
+
+// withWriteParts builds what only writes use before it calls the handler. If
+// that fails, the write must not go on: the field manager only logs a failed
+// conversion, and then the object is stored with wrong managed fields.
+func withWriteParts(handler http.HandlerFunc, crdInfo *crdInfo, requestInfo *apirequest.RequestInfo) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if err := crdInfo.prepareWrite(); err != nil {
+			utilruntime.HandleError(fmt.Errorf("error preparing writes of %s.%s: %w", requestInfo.Resource, requestInfo.APIGroup, err))
+			responsewriters.ErrorNegotiated(
+				apierrors.NewInternalError(fmt.Errorf("error resolving resource")),
+				Codecs, schema.GroupVersion{Group: requestInfo.APIGroup, Version: requestInfo.APIVersion}, w, req,
+			)
+			return
+		}
+		handler(w, req)
+	}
+}
+
+// prepareWrite builds what only writes use, at the first write.
+func (i *crdInfo) prepareWrite() error {
+	_, err := i.typeConverter()
+	return err
 }
 
 func (r *crdHandler) serveResource(w http.ResponseWriter, req *http.Request, requestInfo *apirequest.RequestInfo, crdInfo *crdInfo, crd *apiextensionsv1.CustomResourceDefinition, terminating bool, supportedTypes []string) http.HandlerFunc {
@@ -685,19 +720,12 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 		structuralSchemas[v.Name] = s
 	}
 
-	openAPIModels, err := buildOpenAPIModelsForApply(r.staticOpenAPISpec, crd)
-	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("error building openapi models for %s: %v", crd.Name, err))
-		openAPIModels = nil
-	}
-
-	var typeConverter managedfields.TypeConverter = managedfields.NewDeducedTypeConverter()
-	if len(openAPIModels) > 0 {
-		typeConverter, err = managedfields.NewTypeConverter(openAPIModels, crd.Spec.PreserveUnknownFields)
-		if err != nil {
-			return nil, err
-		}
-	}
+	// Only writes compute managed fields.
+	typeConverter := lazyTypeConverter(sync.OnceValues(func() (managedfields.TypeConverter, error) {
+		r.typeConverterLock.Lock()
+		defer r.typeConverterLock.Unlock()
+		return buildTypeConverter(r.staticOpenAPISpec, crd)
+	}))
 
 	safeConverter, unsafeConverter, err := r.converterFactory.NewConverter(crd)
 	if err != nil {
@@ -1061,6 +1089,7 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 		statusRequestScopes: statusScopes,
 		deprecated:          deprecated,
 		warnings:            warnings,
+		typeConverter:       typeConverter,
 		storageVersion:      storageVersion,
 		waitGroup:           &utilwaitgroup.SafeWaitGroup{},
 	}
@@ -1475,6 +1504,20 @@ func hasServedCRDVersion(spec *apiextensionsv1.CustomResourceDefinitionSpec, ver
 		}
 	}
 	return false
+}
+
+// buildTypeConverter builds the type converter that tracks the managed fields of
+// all versions of the CRD. Without OpenAPI models, it deduces the types.
+func buildTypeConverter(staticOpenAPISpec map[string]*spec.Schema, crd *apiextensionsv1.CustomResourceDefinition) (managedfields.TypeConverter, error) {
+	openAPIModels, err := buildOpenAPIModelsForApply(staticOpenAPISpec, crd)
+	if err != nil {
+		utilruntime.HandleError(fmt.Errorf("error building openapi models for %s: %w", crd.Name, err))
+		return managedfields.NewDeducedTypeConverter(), nil
+	}
+	if len(openAPIModels) == 0 {
+		return managedfields.NewDeducedTypeConverter(), nil
+	}
+	return managedfields.NewTypeConverter(openAPIModels, crd.Spec.PreserveUnknownFields)
 }
 
 // buildOpenAPIModelsForApply constructs openapi models from any validation schemas specified in the custom resource,
