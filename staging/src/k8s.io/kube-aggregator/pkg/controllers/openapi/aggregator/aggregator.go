@@ -103,7 +103,7 @@ func buildAndRegisterSpecAggregatorForLocalServices(downloader *Downloader, lazy
 	for i, handler := range delegationHandlers {
 		name := fmt.Sprintf(localDelegateChainNamePattern, i+1)
 
-		spec := NewCacheableDownloader(name, downloader, handler)
+		spec := newLocalDownloader(name, downloader, handler)
 		s.addLocalSpec(name, spec)
 	}
 
@@ -198,13 +198,13 @@ func (s *specAggregator) buildMergeSpecLocked() cached.Value[[]byte] {
 		var merged *aggregator.RawSpec
 		etags := make([]string, 0, len(results))
 		for i, specInfo := range results {
-			if specInfo.Etag == "" {
+			if len(specInfo.Value) == 0 {
 				continue
 			}
 			result, err := aggregator.ParseRawSpec(specInfo.Value)
 			if err != nil {
-				klog.Warningf("Skipping an invalid OpenAPI spec: %v", err)
-				continue
+				// The last merged spec stays.
+				return nil, "", fmt.Errorf("invalid OpenAPI spec of %s: %w", names[i], err)
 			}
 			if merged == nil {
 				// Paths, Definitions and parameters are set by MergeRawSpecs
@@ -228,7 +228,7 @@ func (s *specAggregator) buildMergeSpecLocked() cached.Value[[]byte] {
 	}, caches)
 }
 
-// skipFailed replaces an error of the source by an empty etag. MergeList merges
+// skipFailed replaces an error of the source by an empty spec. MergeList merges
 // again at each request while a source has an error, and an API service without
 // a spec can stay in this state.
 func skipFailed(source cached.Value[[]byte]) cached.Value[[]byte] {
@@ -252,8 +252,12 @@ func (s *specAggregator) updateServiceLocked(name string) error {
 		return ErrAPIServiceNotFound
 	}
 	result, etag, err := specInfo.downloader.Get()
-	specInfo.spec.Store(cached.Result[[]byte]{Value: result, Etag: etag, Err: err})
-	return err
+	if err != nil {
+		// The last spec stays.
+		return err
+	}
+	specInfo.spec.Store(cached.Result[[]byte]{Value: result, Etag: etag})
+	return nil
 }
 
 // UpdateAPIServiceSpec updates the api service. It is thread safe.

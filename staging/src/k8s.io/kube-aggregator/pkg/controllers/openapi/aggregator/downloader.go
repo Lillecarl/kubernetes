@@ -48,23 +48,36 @@ type cacheableDownloader struct {
 	// json is the serialized spec. A parsed spec takes several times the
 	// memory, and the specs are merged without parsing them.
 	json []byte
-	// pathPrefixes limits the spec of a remote apiservice. It is empty for the
-	// local delegates.
-	pathPrefixes []string
+	// local is set for a delegate in this process. Its spec is used as it is.
+	local bool
+	// pathPrefix limits the spec of a remote apiservice.
+	pathPrefix string
 }
 
 // NewCacheableDownloader creates a downloader that also returns the etag, making it useful to use as a cached dependency.
-// With pathPrefixes, the spec is limited to the paths with these prefixes and the definitions that they use, and is
-// serialized again: a remote server can send any valid JSON. Without them the spec is returned as the handler sends it.
-func NewCacheableDownloader(apiServiceName string, downloader *Downloader, handler http.Handler, pathPrefixes ...string) CacheableDownloader {
+// It is for a remote apiservice: the spec is parsed, limited to the paths with the prefix and the definitions that they
+// use, and serialized again.
+func NewCacheableDownloader(apiServiceName string, downloader *Downloader, handler http.Handler, pathPrefix string) CacheableDownloader {
 	c := &cacheableDownloader{
-		name:         apiServiceName,
-		downloader:   downloader,
-		pathPrefixes: pathPrefixes,
+		name:       apiServiceName,
+		downloader: downloader,
+		pathPrefix: pathPrefix,
 	}
 	c.handler.Store(&handler)
 	return c
 }
+
+// newLocalDownloader creates a downloader for a delegate in this process.
+func newLocalDownloader(name string, downloader *Downloader, handler http.Handler) CacheableDownloader {
+	c := &cacheableDownloader{
+		name:       name,
+		downloader: downloader,
+		local:      true,
+	}
+	c.handler.Store(&handler)
+	return c
+}
+
 func (d *cacheableDownloader) UpdateHandler(handler http.Handler) {
 	d.handler.Store(&handler)
 }
@@ -87,14 +100,10 @@ func (d *cacheableDownloader) get() ([]byte, string, error) {
 	case http.StatusNotModified:
 		// Nothing has changed, do nothing.
 	case http.StatusOK:
-		if len(d.pathPrefixes) > 0 {
-			if json, err = filterJSON(json, d.pathPrefixes); err != nil {
+		if !d.local {
+			if json, err = filterJSON(json, d.pathPrefix); err != nil {
 				return nil, "", err
 			}
-		} else if _, err := aggregator.ParseRawSpec(json); err != nil {
-			// The caller keeps the last valid spec. The members are not
-			// checked: a local delegate serializes parsed specs.
-			return nil, "", err
 		}
 		d.etag = etag
 		d.json = json
@@ -106,12 +115,12 @@ func (d *cacheableDownloader) get() ([]byte, string, error) {
 	return d.json, d.etag, nil
 }
 
-func filterJSON(json []byte, pathPrefixes []string) ([]byte, error) {
+func filterJSON(json []byte, pathPrefix string) ([]byte, error) {
 	openAPISpec := &spec.Swagger{}
 	if err := openAPISpec.UnmarshalJSON(json); err != nil {
 		return nil, err
 	}
-	return aggregator.FilterSpecByPathsWithoutSideEffects(openAPISpec, pathPrefixes).MarshalJSON()
+	return aggregator.FilterSpecByPathsWithoutSideEffects(openAPISpec, []string{pathPrefix}).MarshalJSON()
 }
 
 // Downloader is the OpenAPI downloader type. It will try to download spec from /openapi/v2 or /swagger.json endpoint.
