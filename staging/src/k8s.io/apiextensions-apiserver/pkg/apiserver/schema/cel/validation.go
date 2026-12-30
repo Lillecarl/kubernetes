@@ -855,7 +855,7 @@ func (s *Validator) validateMap(ctx context.Context, fldPath *field.Path, obj, o
 		}
 	}
 	if s.Properties != nil {
-		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
+		// Not in the loop: see TestRulesWalkDoesNotAllocatePerField.
 		var sub Validator
 		for _, k := range s.sortedPropertyKeys {
 			v, ok := obj[k]
