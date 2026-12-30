@@ -257,13 +257,13 @@ func (c *Controller) sync(name string) error {
 func (c *Controller) updateSpecLocked() {
 	specList := make([]cached.Value[[]byte], 0, len(c.specsByName))
 	for crd := range c.specsByName {
-		specList = append(specList, c.specsByName[crd].mergedVersionSpec)
+		specList = append(specList, skipFailed(crd, c.specsByName[crd].mergedVersionSpec))
 	}
 
 	cache := cached.MergeList(func(results []cached.Result[[]byte]) ([]byte, string, error) {
 		localCRDSpec := make([][]byte, 0, len(results))
 		for k := range results {
-			if results[k].Err == nil {
+			if results[k].Etag != "" {
 				localCRDSpec = append(localCRDSpec, results[k].Value)
 			}
 		}
@@ -281,6 +281,19 @@ func (c *Controller) updateSpecLocked() {
 		return mergedSpec, uuid.New().String(), nil
 	}, specList)
 	c.openAPIService.UpdateJSONLazy(cache)
+}
+
+// skipFailed replaces an error of the source by an empty etag. MergeList merges
+// again at each request while a source has an error.
+func skipFailed(crd string, source cached.Value[[]byte]) cached.Value[[]byte] {
+	return cached.Func(func() ([]byte, string, error) {
+		serialized, etag, err := source.Get()
+		if err != nil {
+			klog.Warningf("The OpenAPI v2 spec has no CRD %s: %v", crd, err)
+			return nil, "", nil
+		}
+		return serialized, etag, nil
+	})
 }
 
 func (c *Controller) addCustomResourceDefinition(obj interface{}) {

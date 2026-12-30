@@ -18,6 +18,7 @@ package openapi
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	"k8s.io/apiextensions-api/pkg/client/clientset/clientset/fake"
 	"k8s.io/apiextensions-api/pkg/client/informers/externalversions"
+	"k8s.io/kube-openapi/pkg/aggregator"
 	"k8s.io/kube-openapi/pkg/cached"
 	"k8s.io/kube-openapi/pkg/handler"
 
@@ -53,6 +55,39 @@ func TestBasicAddRemove(t *testing.T) {
 	env.pollForPathNotExists("/apis/stable.example.com/v1/coolfoos")
 	s = env.fetchOpenAPIOrDie()
 	env.expectNoPath(s, "/apis/stable.example.com/v1/coolfoos")
+}
+
+func TestFailedCRDDoesNotRepeatMerge(t *testing.T) {
+	merges := 0
+	static, err := aggregator.ParseRawSpec([]byte(`{"swagger":"2.0","paths":{"/static":{}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &testEnv{t: t, mux: http.NewServeMux()}
+	service := handler.NewOpenAPIService(&spec.Swagger{})
+	service.RegisterOpenAPIVersionedService("/openapi/v2", env.mux)
+	c := &Controller{
+		openAPIService: service,
+		staticSpecSource: cached.Func(func() (*aggregator.RawSpec, string, error) {
+			merges++
+			return static, "static", nil
+		}),
+		specsByName: map[string]*specCache{
+			"valid": {mergedVersionSpec: cached.Static([]byte(`{"swagger":"2.0","paths":{"/valid":{}}}`), "valid")},
+			"failed": {mergedVersionSpec: cached.Func(func() ([]byte, string, error) {
+				return nil, "", errors.New("failed")
+			})},
+		},
+	}
+	c.updateSpecLocked()
+	for range 3 {
+		s := env.fetchOpenAPIOrDie()
+		env.expectPath(s, "/static")
+		env.expectPath(s, "/valid")
+	}
+	if merges != 1 {
+		t.Errorf("expected one merge, got %d", merges)
+	}
 }
 
 func TestTwoCRDsSameGroup(t *testing.T) {
