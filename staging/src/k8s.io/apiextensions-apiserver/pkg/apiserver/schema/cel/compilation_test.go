@@ -183,6 +183,50 @@ func TestCelCompilation(t *testing.T) {
 			},
 		},
 		{
+			name: "plain transition rule before an optional one",
+			input: schema.Structural{
+				Generic: schema.Generic{
+					Type: "integer",
+				},
+				ValidationExtensions: schema.ValidationExtensions{
+					XValidations: apiextensions.ValidationRules{
+						{Rule: "self >= oldSelf"},
+						{Rule: "self >= oldSelf.orValue(1)", OptionalOldSelf: ptr.To(true)},
+						{Rule: "self >= oldSelf.orValue(1)"},
+						{Rule: "self >= oldSelf", OptionalOldSelf: ptr.To(true)},
+					},
+				},
+			},
+			expectedResults: []validationMatcher{
+				matchesAll(noError(), transitionRule(true)),
+				matchesAll(noError(), transitionRule(true)),
+				invalidError("orValue"),
+				invalidError("optional"),
+			},
+		},
+		{
+			name: "optional transition rule before a plain one",
+			input: schema.Structural{
+				Generic: schema.Generic{
+					Type: "integer",
+				},
+				ValidationExtensions: schema.ValidationExtensions{
+					XValidations: apiextensions.ValidationRules{
+						{Rule: "self >= oldSelf.orValue(1)", OptionalOldSelf: ptr.To(true)},
+						{Rule: "self >= oldSelf"},
+						{Rule: "self >= oldSelf", OptionalOldSelf: ptr.To(true)},
+						{Rule: "self >= oldSelf.orValue(1)"},
+					},
+				},
+			},
+			expectedResults: []validationMatcher{
+				matchesAll(noError(), transitionRule(true)),
+				matchesAll(noError(), transitionRule(true)),
+				invalidError("optional"),
+				invalidError("orValue"),
+			},
+		},
+		{
 			name: "optional complex transition rule type checking",
 			input: schema.Structural{
 				Generic: schema.Generic{
