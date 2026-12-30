@@ -132,25 +132,27 @@ func Compile(s *schema.Structural, declType *apiservercel.DeclType, perCallLimit
 	celRules := s.XValidations
 
 	scopedType := declType.MaybeAssignTypeName(generateUniqueSelfTypeName())
-	// Most schemas need only one of the two environments, and to extend one is
-	// a large part of the cost of a rule.
-	var oldSelfEnvSet, optionalOldSelfEnvSet *environment.EnvSet
+	// By optionalOldSelf. Most schemas need only one of the two, and to extend
+	// an environment is a large part of the cost of a rule.
+	envSets := map[bool]*environment.EnvSet{}
 	estimator := newCostEstimator(declType)
 	// compResults is the return value which saves a list of compilation results in the same order as x-kubernetes-validations rules.
 	compResults := make([]CompilationResult, len(celRules))
 	maxCardinality := maxCardinality(declType.MinSerializedSize)
 	for i, rule := range celRules {
-		ruleEnvSet, oldSelfType := &oldSelfEnvSet, scopedType.CelType()
-		if rule.OptionalOldSelf != nil && *rule.OptionalOldSelf {
-			ruleEnvSet, oldSelfType = &optionalOldSelfEnvSet, types.NewOptionalType(scopedType.CelType())
-		}
-		if *ruleEnvSet == nil {
-			var err error
-			if *ruleEnvSet, err = extendEnvSet(baseEnvSet, scopedType, oldSelfType); err != nil {
+		optional := rule.OptionalOldSelf != nil && *rule.OptionalOldSelf
+		if envSets[optional] == nil {
+			oldSelfType := scopedType.CelType()
+			if optional {
+				oldSelfType = types.NewOptionalType(oldSelfType)
+			}
+			envSet, err := extendEnvSet(baseEnvSet, scopedType, oldSelfType)
+			if err != nil {
 				return nil, err
 			}
+			envSets[optional] = envSet
 		}
-		compResults[i] = compileRule(s, rule, *ruleEnvSet, envLoader, estimator, maxCardinality, perCallLimit)
+		compResults[i] = compileRule(s, rule, envSets[optional], envLoader, estimator, maxCardinality, perCallLimit)
 	}
 
 	return compResults, nil
