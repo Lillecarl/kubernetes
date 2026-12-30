@@ -240,6 +240,7 @@ func (c *Controller) buildV3Specs(crd *apiextensionsv1.CustomResourceDefinition)
 			continue
 		}
 		if err := c.buildV3Spec(crd, crd.Name, v.Name); err != nil {
+			utilruntime.HandleError(fmt.Errorf("failed to build the OpenAPI v3 spec of CRD %s, version %s: %w", crd.Name, v.Name, err))
 			built = ""
 		}
 	}
