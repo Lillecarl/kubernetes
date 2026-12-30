@@ -17,7 +17,6 @@ limitations under the License.
 package openapiv3
 
 import (
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -132,22 +131,5 @@ func TestSyncRepeatsFailedBuild(t *testing.T) {
 	env.set(t, newWidgets("uid", 2, "widget-second"))
 	if !strings.Contains(env.published(widgetsPath), "widget-second") {
 		t.Error("the spec was not built again after an error")
-	}
-}
-
-func BenchmarkResync(b *testing.B) {
-	env := newTestEnv(b)
-	crd := newWidgets("uid1", 1, "a widget")
-	root := crd.Spec.Versions[0].Schema.OpenAPIV3Schema
-	root.Properties = map[string]apiextensionsv1.JSONSchemaProps{}
-	for i := range 200 {
-		root.Properties[fmt.Sprintf("field%d", i)] = apiextensionsv1.JSONSchemaProps{Type: "string", Description: "A field."}
-	}
-	env.set(b, crd)
-	b.ReportAllocs()
-	for b.Loop() {
-		if err := env.sync(crd.Name); err != nil {
-			b.Fatal(err)
-		}
 	}
 }
