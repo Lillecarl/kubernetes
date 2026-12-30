@@ -72,6 +72,11 @@ var schemaWalks = []struct {
 }
 
 // A walk must not allocate a copy of the schema for each field of the object.
+//
+// The walks call themselves with the address of a variable that holds the
+// schema of the field. In the loop, the compiler puts this variable on the heap
+// for each field. Before the loop, one variable on the stack serves all fields,
+// so a walk must not keep the address after it returns.
 func TestSchemaWalksDoNotAllocatePerField(t *testing.T) {
 	const fields = 4 + 16 + 64
 	schema, object := nested(3)
@@ -85,18 +90,6 @@ func TestSchemaWalksDoNotAllocatePerField(t *testing.T) {
 				test.walk(object.(map[string]interface{}), &schema)
 			}); allocs > limit {
 				t.Errorf("%v allocations for %d fields", allocs, fields)
-			}
-		})
-	}
-}
-
-func BenchmarkSchemaWalks(b *testing.B) {
-	schema, object := nested(4)
-	for _, test := range schemaWalks {
-		b.Run(test.name, func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				test.walk(object.(map[string]interface{}), &schema)
 			}
 		})
 	}

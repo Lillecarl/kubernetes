@@ -38,7 +38,7 @@ func ValidateListSetsAndMaps(fldPath *field.Path, s *schema.Structural, obj map[
 		}
 	}
 	if s.Properties != nil {
-		// Declared inside the loop, prop would be allocated for every field.
+		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
 		var prop schema.Structural
 		var ok bool
 		for k, v := range obj {

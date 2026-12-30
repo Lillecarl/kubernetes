@@ -60,7 +60,7 @@ func validate(ctx context.Context, pth *field.Path, x interface{}, s *structural
 			allErrs = append(allErrs, validateEmbeddedResource(ctx, pth, x, s)...)
 		}
 
-		// Declared inside the loop, prop would be allocated for every field.
+		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
 		var prop structuralschema.Structural
 		var ok bool
 		for k, v := range x {

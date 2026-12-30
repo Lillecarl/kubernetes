@@ -85,7 +85,7 @@ func (c *coercer) coerce(pth *field.Path, x interface{}, s *structuralschema.Str
 	}()
 	switch x := x.(type) {
 	case map[string]interface{}:
-		// Declared inside the loop, prop would be allocated for every field.
+		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
 		var prop structuralschema.Structural
 		var ok bool
 		for k, v := range x {

@@ -46,7 +46,7 @@ func Default(x interface{}, s *structuralschema.Structural) {
 				x[k] = runtime.DeepCopyJSONValue(prop.Default.Object)
 			}
 		}
-		// Declared inside the loop, prop would be allocated for every field.
+		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
 		var prop structuralschema.Structural
 		var ok bool
 		for k := range x {

@@ -73,7 +73,7 @@ func prune(x interface{}, s *structuralschema.Structural, opts *structuralschema
 			}
 			return
 		}
-		// Declared inside the loop, prop would be allocated for every field.
+		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
 		var prop structuralschema.Structural
 		var ok bool
 		for k, v := range x {
@@ -126,7 +126,7 @@ func skipPrune(x interface{}, s *structuralschema.Structural, opts *structuralsc
 
 	switch x := x.(type) {
 	case map[string]interface{}:
-		// Declared inside the loop, prop would be allocated for every field.
+		// Not in the loop: see TestSchemaWalksDoNotAllocatePerField.
 		var prop structuralschema.Structural
 		var ok bool
 		for k, v := range x {
