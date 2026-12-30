@@ -112,17 +112,52 @@ func TestDetachFieldsV1(t *testing.T) {
 	})
 }
 
+// randomSet returns what a field manager writes, and now and then a value that is no map.
+func randomSet(r *rand.Rand, depth int) map[string]interface{} {
+	set := map[string]interface{}{}
+	for range r.Intn(4) {
+		name := fmt.Sprintf("f:%d", r.Intn(100))
+		switch {
+		case r.Intn(40) == 0:
+			set[name] = []interface{}{nil, "a", int64(1), 1.5, true, []interface{}{}}[r.Intn(6)]
+		case depth > 0:
+			set[name] = randomSet(r, depth-1)
+		default:
+			set[name] = map[string]interface{}{}
+		}
+	}
+	return set
+}
+
 func TestDetachFieldsV1Fuzz(t *testing.T) {
 	seed := rand.Int63()
 	t.Logf("seed %d", seed)
-	f := fuzzer.FuzzerFor(metafuzzer.Funcs, rand.NewSource(seed), serializer.NewCodecFactory(runtime.NewScheme()))
+	r := rand.New(rand.NewSource(seed))
+	detached, kept := 0, 0
+	f := fuzzer.FuzzerFor(metafuzzer.Funcs, r, serializer.NewCodecFactory(runtime.NewScheme()))
 	for range 1000 {
 		meta, obj := &metav1.ObjectMeta{}, map[string]interface{}{}
 		f.Fill(meta)
 		if err := schemaobjectmeta.SetObjectMeta(obj, meta); err != nil {
 			t.Fatal(err)
 		}
+		// The fuzzer leaves fieldsV1 empty.
+		entries, _ := obj["metadata"].(map[string]interface{})["managedFields"].([]interface{})
+		for _, entry := range entries {
+			entry.(map[string]interface{})["fieldsV1"] = randomSet(r, 3)
+		}
 		checkDetached(t, obj)
+		_, fields := detachFieldsV1(obj)
+		for _, set := range fields {
+			if set != nil {
+				detached++
+			} else {
+				kept++
+			}
+		}
+	}
+	if detached == 0 || kept == 0 {
+		t.Errorf("expected both kinds of fieldsV1, got %d detached and %d kept", detached, kept)
 	}
 }
 
