@@ -101,9 +101,10 @@ func (d *cacheableDownloader) get() (compressed.Document, string, error) {
 	case http.StatusNotModified:
 		// Nothing has changed, do nothing.
 	case http.StatusOK:
+		var document compressed.Document
 		if isGzip {
 			// The buffer of the response can be larger than its content.
-			if d.document, err = compressed.FromGzip(bytes.Clone(body)); err != nil {
+			if document, err = compressed.FromGzip(bytes.Clone(body)); err != nil {
 				return compressed.Document{}, "", err
 			}
 		} else {
@@ -112,9 +113,9 @@ func (d *cacheableDownloader) get() (compressed.Document, string, error) {
 					return compressed.Document{}, "", err
 				}
 			}
-			d.document = compressed.New(body)
+			document = compressed.New(body)
 		}
-		d.etag = etag
+		d.document, d.etag = document, etag
 	case http.StatusNotFound:
 		return compressed.Document{}, "", ErrAPIServiceNotFound
 	default:

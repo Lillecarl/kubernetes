@@ -137,3 +137,33 @@ func TestDownloadAcceptsGzipOnlyIfAsked(t *testing.T) {
 		t.Error("expected an error for a remote server")
 	}
 }
+
+func TestDocumentStaysAfterBrokenGzip(t *testing.T) {
+	valid := true
+	local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !valid {
+			w.Header().Set("Etag", `"broken"`)
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write([]byte("broken"))
+			return
+		}
+		w.Header().Set("Etag", `"valid"`)
+		if r.Header.Get("If-None-Match") == `"valid"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Write([]byte(`{"swagger":"2.0","paths":{}}`))
+	})
+	d := newLocalDownloader("local", &Downloader{}, local)
+	if _, _, err := d.Get(); err != nil {
+		t.Fatal(err)
+	}
+	valid = false
+	if _, _, err := d.Get(); err == nil {
+		t.Fatal("expected an error")
+	}
+	valid = true
+	if document, _, err := d.Get(); err != nil || document.IsZero() {
+		t.Errorf("expected the document of the etag, got an empty one, error %v", err)
+	}
+}
