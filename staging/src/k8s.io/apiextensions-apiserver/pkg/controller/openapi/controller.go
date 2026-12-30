@@ -86,24 +86,25 @@ func createSpecCache(crd *apiextensionsv1.CustomResourceDefinition, staticSpecSo
 			// This should never happen, but return the err if it does.
 			return nil, "", err
 		}
-		mergeSpec, err := buildMergedVersionSpec(crd)
+		// First, because a failed static spec stays failed: do not build the
+		// specs of all CRDs at each request then.
+		staticSpec, _, err := staticSpecSource.Get()
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to get base spec: %w", err)
+		}
+		serialized, err := buildSerializedSpec(staticSpec, crd)
 		if err != nil {
 			// The result is an empty spec and not an error: an error makes
 			// each request build it again, and merge the specs of all CRDs.
 			klog.Errorf("Failed to build the OpenAPI v2 spec of CRD %s: %v", crd.Name, err)
 			return nil, generateCRDHash(crd), nil
 		}
-		staticSpec, _, err := staticSpecSource.Get()
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to get base spec: %w", err)
-		}
-		serialized, err := builder.SerializeSpec(staticSpec, mergeSpec)
-		return serialized, generateCRDHash(crd), err
+		return serialized, generateCRDHash(crd), nil
 	}, &s.crdCache)
 	return &s
 }
 
-func buildMergedVersionSpec(crd *apiextensionsv1.CustomResourceDefinition) (*spec.Swagger, error) {
+func buildSerializedSpec(staticSpec *aggregator.RawSpec, crd *apiextensionsv1.CustomResourceDefinition) ([]byte, error) {
 	mergeSpec := &spec.Swagger{}
 	for _, v := range crd.Spec.Versions {
 		if !v.Served {
@@ -123,7 +124,7 @@ func buildMergedVersionSpec(crd *apiextensionsv1.CustomResourceDefinition) (*spe
 			return nil, err
 		}
 	}
-	return mergeSpec, nil
+	return builder.SerializeSpec(staticSpec, mergeSpec)
 }
 
 // NewController creates a new Controller with input CustomResourceDefinition informer

@@ -18,9 +18,11 @@ package openapi
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,13 +59,13 @@ func TestBasicAddRemove(t *testing.T) {
 }
 
 func TestFailedBuildDoesNotRepeatMerge(t *testing.T) {
-	merges := 0
+	var merges atomic.Int64
 	static, err := aggregator.ParseRawSpec([]byte(`{"swagger":"2.0","paths":{"/static":{}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	staticSource := cached.Func(func() (*aggregator.RawSpec, string, error) {
-		merges++
+		merges.Add(1)
 		return static, "static", nil
 	})
 	env := &testEnv{t: t, mux: http.NewServeMux()}
@@ -90,9 +92,9 @@ func TestFailedBuildDoesNotRepeatMerge(t *testing.T) {
 		return s
 	}
 	env.expectNoPath(fetch(), "/apis/stable.example.com/v1/coolfoos")
-	before := merges
+	before := merges.Load()
 	fetch()
-	if merges != before {
+	if merges.Load() != before {
 		t.Error("a request without a change merged the specs again")
 	}
 
@@ -100,6 +102,25 @@ func TestFailedBuildDoesNotRepeatMerge(t *testing.T) {
 	solved.Generation = 2
 	c.specsByName["failing"].update(solved)
 	env.expectPath(fetch(), "/apis/stable.example.com/v1/coolfoos")
+}
+
+func TestFailedStaticSpecBuildsNoCRD(t *testing.T) {
+	staticErr := errors.New("failed")
+	s := createSpecCache(coolFooCRD, cached.Func(func() (*aggregator.RawSpec, string, error) {
+		return &aggregator.RawSpec{}, "", staticErr
+	}))
+	get := func() {
+		if _, _, err := s.mergedVersionSpec.Get(); !errors.Is(err, staticErr) {
+			t.Errorf("unexpected error %v", err)
+		}
+	}
+	if allocs := testing.AllocsPerRun(10, get); allocs > 100 {
+		t.Errorf("the spec of the CRD was built: %v allocations", allocs)
+	}
+	staticErr = nil
+	if spec, etag, err := s.mergedVersionSpec.Get(); err != nil || etag == "" || len(spec) == 0 {
+		t.Errorf("expected a spec after the static spec is there, got etag %q, error %v", etag, err)
+	}
 }
 
 func TestTwoCRDsSameGroup(t *testing.T) {
