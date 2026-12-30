@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -72,7 +72,7 @@ func buildV2(t testing.TB, crd *apiextensionsv1.CustomResourceDefinition) *spec.
 	return s
 }
 
-// normalize returns the bytes that an aggregator serves for the spec.
+// normalize returns a serialized form in which the members of all objects are sorted.
 func normalize(t testing.TB, s *spec.Swagger) []byte {
 	t.Helper()
 	data, err := s.MarshalJSON()
@@ -138,6 +138,14 @@ func TestMergeSerializedSpecs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			parsed := &spec.Swagger{}
+			if err := parsed.UnmarshalJSON(got); err != nil {
+				t.Fatal(err)
+			}
+			got = normalize(t, parsed)
+			if after, err := static.MarshalJSON(); err != nil || !bytes.Equal(after, normalize(t, tc.static)) {
+				t.Errorf("the merge changed the static spec: %v", err)
+			}
 			if want := normalize(t, expected); !bytes.Equal(got, want) {
 				i := 0
 				for i < min(len(got), len(want)) && got[i] == want[i] {
@@ -146,6 +154,30 @@ func TestMergeSerializedSpecs(t *testing.T) {
 				t.Errorf("specs differ at byte %d:\nexpected ...%.300s\ngot      ...%.300s", i, want[max(0, i-150):], got[max(0, i-150):])
 			}
 		})
+	}
+}
+
+func TestSerializeSpecKeepsIntegers(t *testing.T) {
+	const enum = `"enum":[9007199254740993,9007199254740992]`
+	crd := widgetCRD(0, 1)
+	crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["large"] = apiextensionsv1.JSONSchemaProps{
+		Type: "integer",
+		Enum: []apiextensionsv1.JSON{{Raw: []byte("9007199254740993")}, {Raw: []byte("9007199254740992")}},
+	}
+	static, err := aggregator.NewRawSpec(buildV2(t, widgetCRD(1, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	serialized, err := SerializeSpec(static, buildV2(t, crd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := MergeSerializedSpecs(static, serialized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(merged, []byte(enum)) {
+		t.Errorf("the spec does not have %s", enum)
 	}
 }
 

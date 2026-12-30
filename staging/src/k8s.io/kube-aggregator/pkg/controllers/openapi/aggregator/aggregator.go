@@ -188,33 +188,31 @@ func (s *specAggregator) buildMergeSpecLocked() cached.Value[[]byte] {
 	}
 	sortByPriority(apiServices)
 	caches := make([]cached.Value[[]byte], len(apiServices))
+	names := make([]string, len(apiServices))
 	for i, apiService := range apiServices {
-		caches[i] = &(s.specsByAPIServiceName[apiService.Name].spec)
+		caches[i] = skipFailed(&(s.specsByAPIServiceName[apiService.Name].spec))
+		names[i] = apiService.Name
 	}
 
 	return cached.MergeList(func(results []cached.Result[[]byte]) ([]byte, string, error) {
 		var merged *aggregator.RawSpec
 		etags := make([]string, 0, len(results))
-		for _, specInfo := range results {
-			json, etag, err := specInfo.Get()
-			if err != nil {
-				// APIService name and err message will be included in
-				// the error message as part of decorateError
-				klog.Warning(err)
+		for i, specInfo := range results {
+			if specInfo.Etag == "" {
 				continue
 			}
-			result, err := aggregator.ParseRawSpec(json)
+			result, err := aggregator.ParseRawSpec(specInfo.Value)
 			if err != nil {
 				klog.Warningf("Skipping an invalid OpenAPI spec: %v", err)
 				continue
 			}
 			if merged == nil {
-				// Paths, Definitions and parameters are set by
-				// MergeRawSpecsIgnorePathConflictRenamingDefinitionsAndParameters
+				// Paths, Definitions and parameters are set by MergeRawSpecs
 				merged = &aggregator.RawSpec{Root: result.Root}
 			}
-			etags = append(etags, etag)
-			if err := aggregator.MergeRawSpecsIgnorePathConflictRenamingDefinitionsAndParameters(merged, result); err != nil {
+			// Two API services of one server can have the same etag.
+			etags = append(etags, names[i], specInfo.Etag)
+			if err := aggregator.MergeRawSpecs(merged, result); err != nil {
 				return nil, "", fmt.Errorf("failed to build merge specs: %v", err)
 			}
 		}
@@ -228,6 +226,22 @@ func (s *specAggregator) buildMergeSpecLocked() cached.Value[[]byte] {
 		// Printing the etags list is stable because it is sorted.
 		return json, fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%#v", etags)))), nil
 	}, caches)
+}
+
+// skipFailed replaces an error of the source by an empty etag. MergeList merges
+// again at each request while a source has an error, and an API service without
+// a spec can stay in this state.
+func skipFailed(source cached.Value[[]byte]) cached.Value[[]byte] {
+	return cached.Func(func() ([]byte, string, error) {
+		json, etag, err := source.Get()
+		if err != nil {
+			// APIService name and err message will be included in
+			// the error message as part of decorateError
+			klog.Warning(err)
+			return nil, "", nil
+		}
+		return json, etag, nil
+	})
 }
 
 // updateServiceLocked updates the spec cache by downloading the latest

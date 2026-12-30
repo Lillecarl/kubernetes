@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -23,7 +23,7 @@ import (
 	"maps"
 	"strings"
 
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/kube-openapi/pkg/spec3"
 )
 
 type serializedV3 struct {
@@ -38,9 +38,7 @@ type serializedComponents struct {
 }
 
 // MergeSerializedSpecsV3 does the same as MergeSpecsV3 with serialized specs,
-// and copies their paths and schemas without parsing them. It leaves out a spec
-// that conflicts with the ones before it, so that a conflict does not make the
-// other CRDs of a group version unavailable.
+// and copies their paths and schemas without parsing them.
 func MergeSerializedSpecsV3(crdSpecs ...[]byte) ([]byte, error) {
 	merged := serializedV3{}
 	for i, data := range crdSpecs {
@@ -59,8 +57,7 @@ func MergeSerializedSpecsV3(crdSpecs ...[]byte) ([]byte, error) {
 				merged.Components = &serializedComponents{Schemas: map[string]json.RawMessage{}}
 			}
 			if conflict := conflictingSchema(merged.Components.Schemas, s.Components.Schemas); conflict != "" {
-				utilruntime.HandleError(fmt.Errorf("OpenAPI V3 merge schema conflict on %s", conflict))
-				continue
+				return nil, fmt.Errorf("OpenAPI V3 merge schema conflict on %s", conflict)
 			}
 			for k, v := range s.Components.Schemas {
 				if _, exists := merged.Components.Schemas[k]; !exists {
@@ -85,9 +82,28 @@ func MergeSerializedSpecsV3(crdSpecs ...[]byte) ([]byte, error) {
 // not all CRDs share, or an empty string.
 func conflictingSchema(a, b map[string]json.RawMessage) string {
 	for k := range b {
-		if _, exists := a[k]; exists && !strings.HasPrefix(k, metadataGV) && !strings.HasPrefix(k, autoscalingGV) {
+		if _, exists := a[k]; exists && !isSharedSchema(k) {
 			return k
 		}
 	}
 	return ""
+}
+
+func isSharedSchema(name string) bool {
+	return strings.HasPrefix(name, metadataGV) || strings.HasPrefix(name, autoscalingGV)
+}
+
+// OwnSchemasV3 returns the names of the schemas that MergeSerializedSpecsV3
+// accepts from one CRD only.
+func OwnSchemasV3(s *spec3.OpenAPI) []string {
+	if s.Components == nil {
+		return nil
+	}
+	var names []string
+	for name := range s.Components.Schemas {
+		if !isSharedSchema(name) {
+			names = append(names, name)
+		}
+	}
+	return names
 }

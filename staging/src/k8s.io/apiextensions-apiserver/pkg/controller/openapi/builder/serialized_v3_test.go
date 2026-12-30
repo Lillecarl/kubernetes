@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -107,18 +107,12 @@ func TestMergeSerializedSpecsV3(t *testing.T) {
 }
 
 func TestMergeSerializedSpecsV3Conflict(t *testing.T) {
-	first, second := buildGadgetV3(t, 0, 1), buildGadgetV3(t, 1, 1)
-	specs := marshalV3(t, first, buildGadgetV3(t, 0, 2), second)
-	merged, err := MergeSpecsV3(first, second)
-	if err != nil {
-		t.Fatal(err)
+	specs := []*spec3.OpenAPI{buildGadgetV3(t, 0, 1), buildGadgetV3(t, 0, 2)}
+	if _, err := MergeSpecsV3(specs...); err == nil {
+		t.Fatal("the specs do not conflict")
 	}
-	got, err := MergeSerializedSpecsV3(specs...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := marshalV3(t, merged)[0]; !bytes.Equal(got, want) {
-		t.Errorf("expected the spec without the conflicting CRD %s\ngot %s", want, got)
+	if _, err := MergeSerializedSpecsV3(marshalV3(t, specs...)...); err == nil {
+		t.Error("expected an error")
 	}
 }
 

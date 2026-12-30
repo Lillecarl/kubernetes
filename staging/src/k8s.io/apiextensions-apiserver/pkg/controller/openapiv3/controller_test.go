@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -116,6 +116,23 @@ func TestSyncBuildsOncePerGeneration(t *testing.T) {
 	}
 	env.set(t, newWidgets("uid2", 2, "widget-third"))
 	expect("established again", "widget-third")
+}
+
+func TestSyncRepeatsFailedBuild(t *testing.T) {
+	env := newTestEnv(t)
+	env.set(t, newWidgets("uid", 1, "widget-first"))
+
+	invalid := newWidgets("uid", 2, "widget-invalid")
+	invalid.Spec.Versions[0].Schema.OpenAPIV3Schema.Default = &apiextensionsv1.JSON{Raw: []byte("{")}
+	env.set(t, invalid)
+	if !strings.Contains(env.published(widgetsPath), "widget-first") {
+		t.Error("the last valid spec is not published")
+	}
+
+	env.set(t, newWidgets("uid", 2, "widget-second"))
+	if !strings.Contains(env.published(widgetsPath), "widget-second") {
+		t.Error("the spec was not built again after an error")
+	}
 }
 
 func BenchmarkResync(b *testing.B) {

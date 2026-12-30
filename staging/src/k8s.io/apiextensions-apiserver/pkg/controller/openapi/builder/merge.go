@@ -105,18 +105,7 @@ func mergeSpec(dest, source *spec.Swagger) {
 // out definitions and parameters that staticSpec has too: every CRD references
 // the same meta types.
 func SerializeSpec(staticSpec *aggregator.RawSpec, crdSpec *spec.Swagger) ([]byte, error) {
-	data, err := crdSpec.MarshalJSON()
-	if err != nil {
-		return nil, err
-	}
-	// Extensions such as x-kubernetes-validations are Go structs. Parse the
-	// spec, so that their members have the order that they get when a client
-	// or an aggregator parses and serializes the spec.
-	normalized := &spec.Swagger{}
-	if err := normalized.UnmarshalJSON(data); err != nil {
-		return nil, err
-	}
-	raw, err := aggregator.NewRawSpec(normalized)
+	raw, err := aggregator.NewRawSpec(crdSpec)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +142,7 @@ func MergeSerializedSpecs(staticSpec *aggregator.RawSpec, crdSpecs ...[]byte) ([
 
 	// The static spec has the highest priority. Resolve conflicts to prevent user-defined
 	// CRDs potentially overlapping the built-in apiextensions API
-	if err := aggregator.MergeRawSpecsIgnorePathConflictRenamingDefinitionsAndParameters(merged, crdSpec); err != nil {
+	if err := aggregator.MergeRawSpecs(merged, crdSpec); err != nil {
 		return nil, err
 	}
 	return merged.MarshalJSON()

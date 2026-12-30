@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -18,15 +18,18 @@ package aggregator
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"runtime"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
 	"k8s.io/kube-openapi/pkg/aggregator"
+	"k8s.io/kube-openapi/pkg/cached"
 	"k8s.io/kube-openapi/pkg/validation/spec"
 )
 
@@ -37,10 +40,12 @@ type jsonHandler struct {
 }
 
 func (h *jsonHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Etag", h.etag)
-	if r.Header.Get("If-None-Match") == h.etag {
-		w.WriteHeader(http.StatusNotModified)
-		return
+	if h.etag != "" {
+		w.Header().Set("Etag", h.etag)
+		if r.Header.Get("If-None-Match") == h.etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 	w.Write(h.json)
 }
@@ -101,11 +106,7 @@ func TestServedSpecEqualsParsedMerge(t *testing.T) {
 
 	mux := http.NewServeMux()
 	s := buildAndRegisterSpecAggregator([]http.Handler{static, crds}, mux)
-	apiService := &v1.APIService{
-		ObjectMeta: metav1.ObjectMeta{Name: "v1.remote"},
-		Spec:       v1.APIServiceSpec{Group: "remote", Version: "v1", Service: &v1.ServiceReference{Name: "remote"}},
-	}
-	if err := s.AddUpdateAPIService(apiService, remote); err != nil {
+	if err := s.AddUpdateAPIService(newAPIService("remote", "v1"), remote); err != nil {
 		t.Fatal(err)
 	}
 
@@ -141,10 +142,126 @@ func TestServedSpecEqualsParsedMerge(t *testing.T) {
 	t.Run("changed local spec", check)
 
 	// A remote server can send its members in any order and with whitespace.
-	remote.json = bytes.ReplaceAll(remote.json, []byte(`"type":"string","description"`), []byte(`"type" : "string", "description"`))
-	remote.json = bytes.ReplaceAll(remote.json, []byte(`"$ref":"#/`), []byte(`"$ref" : "#\/`))
+	for pattern, replacement := range map[string]string{
+		`("description":"Field[^"]*"),("type":"string")`: `$2 , $1`,
+		`"\$ref":"#/`: `"$$ref" : "#\/`,
+	} {
+		changed := regexp.MustCompile(pattern).ReplaceAll(remote.json, []byte(replacement))
+		if bytes.Equal(changed, remote.json) {
+			t.Fatalf("%s is not in the spec", pattern)
+		}
+		remote.json = changed
+	}
 	remote.etag = `"remote changed"`
 	t.Run("remote spec in another form", check)
+}
+
+func TestInvalidLocalSpecKeepsLastValid(t *testing.T) {
+	static := &jsonHandler{kindsJSON(t, "static", 3, "Meta"), `"static"`}
+	crds := &jsonHandler{kindsJSON(t, "crds", 3, "Meta"), `"valid"`}
+	mux := http.NewServeMux()
+	buildAndRegisterSpecAggregator([]http.Handler{static, crds}, mux)
+	valid := getJSON(t, mux)
+
+	crds.json, crds.etag = crds.json[:len(crds.json)/2], `"invalid"`
+	for range 2 {
+		if got := getJSON(t, mux); !bytes.Equal(got, valid) {
+			t.Errorf("expected the last valid spec\ngot %s", got)
+		}
+	}
+
+	crds.json, crds.etag = kindsJSON(t, "crds", 5, "Meta"), `"valid again"`
+	if got := getJSON(t, mux); !bytes.Contains(got, []byte("crds.Kind4")) {
+		t.Errorf("the new valid spec is not served\ngot %s", got)
+	}
+}
+
+func newAPIService(group, version string) *v1.APIService {
+	return &v1.APIService{
+		ObjectMeta: metav1.ObjectMeta{Name: version + "." + group},
+		Spec:       v1.APIServiceSpec{Group: group, Version: version, Service: &v1.ServiceReference{Name: group}},
+	}
+}
+
+func TestFailedServiceDoesNotRepeatMerge(t *testing.T) {
+	static := &jsonHandler{kindsJSON(t, "static", 3, "Meta"), `"static"`}
+	s := buildAndRegisterSpecAggregator([]http.Handler{static}, http.NewServeMux())
+	if err := s.AddUpdateAPIService(newAPIService("remote", "v1"), http.NotFoundHandler()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateAPIServiceSpec("v1.remote"); err == nil {
+		t.Fatal("expected an error")
+	}
+	merged := s.buildMergeSpecLocked()
+	first, _, err := merged.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := merged.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if &first[0] != &second[0] {
+		t.Error("the specs were merged again without a change")
+	}
+}
+
+func TestServicesOfOneServerWithOneEtag(t *testing.T) {
+	json := parseJSON(t, kindsJSON(t, "g", 1, "Meta"))
+	json.Paths.Paths["/apis/g/v2/kind0"] = json.Paths.Paths["/apis/g/v1/kind0"]
+	data, err := json.MarshalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &jsonHandler{data, `"one"`}
+	mux := http.NewServeMux()
+	s := buildAndRegisterSpecAggregator(nil, mux)
+	add := func(version string) {
+		t.Helper()
+		if err := s.AddUpdateAPIService(newAPIService("g", version), server); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpdateAPIServiceSpec(version + ".g"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("v1")
+	expectPath(t, parseJSON(t, getJSON(t, mux)), "/apis/g/v1/kind0")
+	s.RemoveAPIService("v1.g")
+	add("v2")
+	got := parseJSON(t, getJSON(t, mux))
+	expectPath(t, got, "/apis/g/v2/kind0")
+	expectNoPath(t, got, "/apis/g/v1/kind0")
+}
+
+func TestNoSpecIsAnError(t *testing.T) {
+	failed := cached.Func(func() (*spec.Swagger, string, error) { return nil, "", errors.New("failed") })
+	downloader := NewDownloader()
+	s := buildAndRegisterSpecAggregatorForLocalServices(&downloader, failed, nil, http.NewServeMux())
+	if _, _, err := s.buildMergeSpecLocked().Get(); err == nil {
+		t.Error("expected an error")
+	}
+}
+
+func TestDownloadOfRemoteSpec(t *testing.T) {
+	downloader := NewDownloader()
+	server := &jsonHandler{kindsJSON(t, "g", 1, "Meta"), ""}
+	d := NewCacheableDownloader("v1.g", &downloader, server, "/apis/g/v1/")
+
+	first, etag, err := d.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second, secondEtag, err := d.Get(); err != nil || secondEtag != etag || &first[0] != &second[0] {
+		t.Errorf("the spec of a server without etags was parsed again: %v", err)
+	}
+
+	server.json, server.etag = []byte(`{"paths":[]}`), `"invalid"`
+	for range 2 {
+		if _, _, err := d.Get(); err == nil {
+			t.Error("expected an error for an invalid spec")
+		}
+	}
 }
 
 // BenchmarkLocalSpecChange measures a request after the spec of one of two
