@@ -31,6 +31,11 @@ import (
 // The naming controller refuses a name that another CRD has, but the name stays
 // in the spec of the CRD, from which the OpenAPI spec is built.
 func TestConflictKeepsPublishedSpec(t *testing.T) {
+	t.Run("requested before", func(t *testing.T) { testConflict(t, true) })
+	t.Run("not requested before", func(t *testing.T) { testConflict(t, false) })
+}
+
+func testConflict(t *testing.T, requestBefore bool) {
 	informer := informers.NewSharedInformerFactory(nil, 0).Apiextensions().V1().CustomResourceDefinitions()
 	c := NewController(informer)
 	defer c.queue.ShutDown()
@@ -73,7 +78,9 @@ func TestConflictKeepsPublishedSpec(t *testing.T) {
 
 	set("Beta", "BetaList")
 	set("Alpha", "AlphaList")
-	expect("two CRDs", "Alpha", "AlphaList", "Beta", "BetaList")
+	if requestBefore {
+		expect("two CRDs", "Alpha", "AlphaList", "Beta", "BetaList")
+	}
 	set("Alpha", "BetaList")
 	expect("conflict", "Alpha", "AlphaList", "Beta", "BetaList")
 	set("Alpha", "AlphasList")
