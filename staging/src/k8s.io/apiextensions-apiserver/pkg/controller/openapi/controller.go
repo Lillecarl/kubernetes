@@ -261,13 +261,13 @@ func (c *Controller) sync(name string) error {
 func (c *Controller) updateSpecLocked() {
 	specList := make([]cached.Value[compressed.Document], 0, len(c.specsByName))
 	for crd := range c.specsByName {
-		specList = append(specList, c.specsByName[crd].mergedVersionSpec)
+		specList = append(specList, skipFailed(crd, c.specsByName[crd].mergedVersionSpec))
 	}
 
 	cache := cached.MergeList(func(results []cached.Result[compressed.Document]) (compressed.Document, string, error) {
 		localCRDSpec := make([][]byte, 0, len(results))
 		for k := range results {
-			if results[k].Err == nil {
+			if results[k].Etag != "" {
 				serialized, err := results[k].Value.Bytes()
 				if err != nil {
 					return compressed.Document{}, "", fmt.Errorf("failed to read a spec: %w", err)
@@ -289,6 +289,19 @@ func (c *Controller) updateSpecLocked() {
 		return compressed.New(mergedSpec), uuid.New().String(), nil
 	}, specList)
 	c.openAPIService.UpdateDocumentLazy(cache)
+}
+
+// skipFailed replaces an error of the source by an empty etag. MergeList merges
+// again at each request while a source has an error.
+func skipFailed(crd string, source cached.Value[compressed.Document]) cached.Value[compressed.Document] {
+	return cached.Func(func() (compressed.Document, string, error) {
+		serialized, etag, err := source.Get()
+		if err != nil {
+			klog.Warningf("The OpenAPI v2 spec has no CRD %s: %v", crd, err)
+			return compressed.Document{}, "", nil
+		}
+		return serialized, etag, nil
+	})
 }
 
 func (c *Controller) addCustomResourceDefinition(obj interface{}) {

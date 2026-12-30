@@ -105,7 +105,8 @@ func (d *cacheableDownloader) get() (compressed.Document, string, error) {
 	return d.json, d.etag, nil
 }
 
-// checkRaw returns the error that the merge of the document gives.
+// checkRaw returns an error if the document cannot be split for a merge. It does
+// not check the members: a local delegate serializes parsed specs.
 func checkRaw(document compressed.Document) error {
 	json, err := document.Bytes()
 	if err != nil {
@@ -203,7 +204,8 @@ func (s *Downloader) downloadJSON(handler http.Handler, etag string, gzip bool) 
 		// Gracefully skip 404, assuming the server won't provide any spec
 		return compressed.Document{}, "", http.StatusNotFound, nil
 	case http.StatusOK:
-		// Nobody asks a remote server for gzip: its content can be very large.
+		// The transport to a remote server can ask for gzip itself, and then
+		// gives the content.
 		if gzip && writer.Header().Get("Content-Encoding") == "gzip" {
 			// The buffer of the writer grows in steps and can be larger than its content.
 			if json, err = compressed.FromGzip(bytes.Clone(writer.Data())); err != nil {
