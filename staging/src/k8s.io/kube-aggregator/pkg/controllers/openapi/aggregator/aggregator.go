@@ -70,7 +70,7 @@ type openAPISpecInfo struct {
 	spec cached.LastSuccess[[]byte]
 	// valid is the last spec that could be split for a merge, normally the
 	// same bytes as spec.
-	valid atomic.Pointer[[]byte]
+	valid atomic.Pointer[cached.Result[[]byte]]
 
 	// The downloader is used only for non-local apiservices to
 	// re-update the spec every so often.
@@ -80,18 +80,20 @@ type openAPISpecInfo struct {
 }
 
 // parse splits a serialized spec. The last valid one replaces an invalid one, so
-// that the changes of other specs are still published.
-func (i *openAPISpecInfo) parse(name string, json []byte) (*aggregator.RawSpec, error) {
-	parsed, err := aggregator.ParseRawSpec(json)
+// that the changes of other specs are still published. The etag is that of the
+// spec that is used.
+func (i *openAPISpecInfo) parse(name string, source cached.Result[[]byte]) (*aggregator.RawSpec, string, error) {
+	parsed, err := aggregator.ParseRawSpec(source.Value)
 	if err == nil {
-		i.valid.Store(&json)
-		return parsed, nil
+		i.valid.Store(&source)
+		return parsed, source.Etag, nil
 	}
 	klog.Errorf("Invalid OpenAPI spec of %s: %v", name, err)
 	if valid := i.valid.Load(); valid != nil {
-		return aggregator.ParseRawSpec(*valid)
+		parsed, err = aggregator.ParseRawSpec(valid.Value)
+		return parsed, valid.Etag, err
 	}
-	return nil, err
+	return nil, "", err
 }
 
 type specAggregator struct {
@@ -222,7 +224,7 @@ func (s *specAggregator) buildMergeSpecLocked() cached.Value[[]byte] {
 			if len(specInfo.Value) == 0 {
 				continue
 			}
-			result, err := infos[i].parse(names[i], specInfo.Value)
+			result, etag, err := infos[i].parse(names[i], specInfo)
 			if err != nil {
 				continue
 			}
@@ -231,7 +233,7 @@ func (s *specAggregator) buildMergeSpecLocked() cached.Value[[]byte] {
 				merged = &aggregator.RawSpec{Root: result.Root}
 			}
 			// Two API services of one server can have the same etag.
-			etags = append(etags, names[i], specInfo.Etag)
+			etags = append(etags, names[i], etag)
 			if err := aggregator.MergeRawSpecs(merged, result); err != nil {
 				return nil, "", fmt.Errorf("failed to build merge specs: %v", err)
 			}

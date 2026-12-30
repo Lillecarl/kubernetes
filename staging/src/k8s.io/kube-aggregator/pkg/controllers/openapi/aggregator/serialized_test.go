@@ -202,6 +202,26 @@ func TestInvalidLocalSpecKeepsLastValid(t *testing.T) {
 	}
 }
 
+// The etag of the merged spec belongs to the last valid spec, not to the invalid one.
+func TestLastValidSpecChangesDuringFailedMerge(t *testing.T) {
+	static := &jsonHandler{kindsJSON(t, "static", 1, "Meta"), `"static"`}
+	crds := &jsonHandler{kindsJSON(t, "crds", 1, "Meta"), `"crds 1"`}
+	mux := http.NewServeMux()
+	buildAndRegisterSpecAggregator([]http.Handler{crds, static}, mux)
+	getJSON(t, mux)
+	validStatic, invalid := *static, jsonHandler{[]byte(`{`), `"invalid"`}
+
+	*crds = invalid
+	getJSON(t, mux)
+
+	*crds = jsonHandler{kindsJSON(t, "crds", 2, "Meta"), `"crds 2"`}
+	*static = jsonHandler{[]byte(`{"paths":{"/b":{}},"definitions":{"Meta":[]}}`), `"conflict"`}
+	expectNoPath(t, parseJSON(t, getJSON(t, mux)), "/apis/crds/v1/kind1")
+
+	*crds, *static = invalid, validStatic
+	expectPath(t, parseJSON(t, getJSON(t, mux)), "/apis/crds/v1/kind1")
+}
+
 func TestInvalidFirstLocalSpecIsLeftOut(t *testing.T) {
 	for _, invalid := range []string{"", "{", "[]"} {
 		static := &jsonHandler{kindsJSON(t, "static", 1, "Meta"), `"static"`}
