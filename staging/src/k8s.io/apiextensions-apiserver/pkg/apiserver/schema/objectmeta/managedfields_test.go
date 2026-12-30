@@ -100,6 +100,11 @@ func TestDetachFieldsV1(t *testing.T) {
 			checkDetached(t, obj)
 		})
 	}
+	t.Run("nil map in a set", func(t *testing.T) {
+		checkDetached(t, map[string]interface{}{"metadata": map[string]interface{}{"managedFields": []interface{}{
+			map[string]interface{}{"fieldsV1": map[string]interface{}{"f:spec": map[string]interface{}(nil)}},
+		}}})
+	})
 	t.Run("invalid text", func(t *testing.T) {
 		checkDetached(t, map[string]interface{}{"metadata": map[string]interface{}{"managedFields": []interface{}{
 			map[string]interface{}{"fieldsV1": map[string]interface{}{"f:\xff": map[string]interface{}{}}},
