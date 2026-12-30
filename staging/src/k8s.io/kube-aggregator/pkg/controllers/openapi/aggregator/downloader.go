@@ -92,7 +92,8 @@ func (d *cacheableDownloader) get() ([]byte, string, error) {
 				return nil, "", err
 			}
 		} else if _, err := aggregator.ParseRawSpec(json); err != nil {
-			// The caller keeps the last valid spec.
+			// The caller keeps the last valid spec. The members are not
+			// checked: a local delegate serializes parsed specs.
 			return nil, "", err
 		}
 		d.etag = etag
