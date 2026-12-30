@@ -697,3 +697,28 @@ func TestGetDefinitionRefPrefix(t *testing.T) {
 		t.Errorf("v2 ref (%v) does not have the correct prefix (%v)", v2String, definitionPrefix)
 	}
 }
+
+func TestBuildDoesNotWriteIntoRequired(t *testing.T) {
+	// A decoded list can have more capacity than elements.
+	backing := []string{"spec", "", ""}
+	isTrue := true
+	crd := &apiextensionsv1.CustomResourceDefinition{Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+		Group: "example.com",
+		Names: apiextensionsv1.CustomResourceDefinitionNames{Plural: "widgets", Singular: "widget", Kind: "Widget", ListKind: "WidgetList"},
+		Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{
+			Name: "v1", Served: true, Storage: true,
+			Schema: &apiextensionsv1.CustomResourceValidation{OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
+				Type: "object",
+				Properties: map[string]apiextensionsv1.JSONSchemaProps{"template": {
+					Type: "object", XEmbeddedResource: true, XPreserveUnknownFields: &isTrue, Required: backing[:1],
+				}},
+			}},
+		}},
+	}}
+	if _, err := BuildOpenAPIV3(crd, "v1", Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if backing[1] != "" || backing[2] != "" {
+		t.Errorf("the build wrote into the list of the CRD: %q", backing)
+	}
+}
