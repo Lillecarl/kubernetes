@@ -231,7 +231,10 @@ func (w *Walker) walkParameter(param *spec.Parameter) *spec.Parameter {
 	}
 	if param.Items != nil {
 		if r := w.RefCallback(&param.Items.Ref); r != &param.Items.Ref {
-			param.Items.Ref = *r
+			clone()
+			items := *param.Items
+			items.Ref = *r
+			param.Items = &items
 		}
 	}
 

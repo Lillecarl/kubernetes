@@ -231,26 +231,25 @@ func mergeSpecs(dest, source *spec.Swagger, renameModelConflicts, renameParamete
 	}
 
 	// Check for model conflicts and rename to make definitions conflict-free (modulo different GVKs)
+	renames := conflictRenames(dest.Definitions, source.Definitions, func(_ string, member *spec.Schema) func(*spec.Schema) bool {
+		return func(other *spec.Schema) bool { return deepEqualDefinitionsModuloGVKs(other, member) }
+	})
 	if !renameModelConflicts {
-		for k, v := range source.Definitions {
-			if existing, found := dest.Definitions[k]; found && !deepEqualDefinitionsModuloGVKs(&existing, &v) {
-				return fmt.Errorf("model name conflict in merging OpenAPI spec: %s", k)
-			}
+		for k := range renames {
+			return fmt.Errorf("model name conflict in merging OpenAPI spec: %s", k)
 		}
 	}
-	renames := conflictRenames(dest.Definitions, source.Definitions, deepEqualDefinitionsModuloGVKs)
 	source = renameDefinitions(source, renames)
 
 	// Check for parameter conflicts and rename to make parameters conflict-free
-	equalParameters := func(p1, p2 *spec.Parameter) bool { return reflect.DeepEqual(p1, p2) }
+	renames = conflictRenames(dest.Parameters, source.Parameters, func(_ string, member *spec.Parameter) func(*spec.Parameter) bool {
+		return func(other *spec.Parameter) bool { return reflect.DeepEqual(other, member) }
+	})
 	if !renameParameterConflicts {
-		for k, p := range source.Parameters {
-			if existing, found := dest.Parameters[k]; found && !equalParameters(&existing, &p) {
-				return fmt.Errorf("parameter name conflict in merging OpenAPI spec: %s", k)
-			}
+		for k := range renames {
+			return fmt.Errorf("parameter name conflict in merging OpenAPI spec: %s", k)
 		}
 	}
-	renames = conflictRenames(dest.Parameters, source.Parameters, equalParameters)
 	source = renameParameters(source, renames)
 
 	// Now without conflict (modulo different GVKs), copy definitions to dest
@@ -299,8 +298,9 @@ func mergeSpecs(dest, source *spec.Swagger, renameModelConflicts, renameParamete
 
 // conflictRenames returns new names for the members of source that have the same
 // name as a different member of dest. A new name can be that of an equal member
-// of dest which was renamed before.
-func conflictRenames[M ~map[string]V, V any](dest, source M, equal func(a, b *V) bool) map[string]string {
+// of dest which was renamed before. equalTo returns the comparison with a member
+// of source, which can be compared with many members of dest.
+func conflictRenames[M ~map[string]V, V any](dest, source M, equalTo func(name string, member *V) func(other *V) bool) map[string]string {
 	usedNames := map[string]bool{}
 	for k := range dest {
 		usedNames[k] = true
@@ -309,7 +309,11 @@ func conflictRenames[M ~map[string]V, V any](dest, source M, equal func(a, b *V)
 LOOP:
 	for k, v := range source {
 		existing, found := dest[k]
-		if !found || equal(&existing, &v) {
+		if !found {
+			continue
+		}
+		equal := equalTo(k, &v)
+		if equal(&existing) {
 			continue
 		}
 
@@ -320,7 +324,7 @@ LOOP:
 			i++
 			newName = fmt.Sprintf("%s_v%d", k, i)
 			existing, found = dest[newName]
-			if found && equal(&existing, &v) {
+			if found && equal(&existing) {
 				renames[k] = newName
 				continue LOOP
 			}
