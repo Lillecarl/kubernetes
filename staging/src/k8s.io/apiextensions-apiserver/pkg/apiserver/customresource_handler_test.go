@@ -43,6 +43,7 @@ import (
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/conversion"
 	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
+	apiservervalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	"k8s.io/apiextensions-apiserver/pkg/controller/establish"
 	metainternalversion "k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -54,6 +55,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/apiserver/pkg/admission"
+	"k8s.io/apiserver/pkg/audit"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"k8s.io/apiserver/pkg/endpoints/discovery"
 	apirequest "k8s.io/apiserver/pkg/endpoints/request"
@@ -535,7 +537,7 @@ func newWriteTestHandler(t *testing.T, properties map[string]apiextensionsv1.JSO
 			req.URL.RawQuery = "fieldManager=test"
 			verb = "patch"
 		}
-		req = req.WithContext(apirequest.WithRequestInfo(apirequest.NewContext(), &apirequest.RequestInfo{
+		req = req.WithContext(apirequest.WithRequestInfo(audit.WithAuditContext(apirequest.NewContext()), &apirequest.RequestInfo{
 			IsResourceRequest: true, Path: url, Verb: verb, APIPrefix: "apis", APIGroup: crd.Spec.Group,
 			APIVersion: "v1beta1", Resource: crd.Spec.Names.Plural, Name: name, Subresource: subresource,
 		}))
@@ -583,14 +585,77 @@ func TestHandlerBuildsTypeConverterAtFirstWrite(t *testing.T) {
 
 func TestHandlerRefusesWritesWithoutTypeConverter(t *testing.T) {
 	_, info, send := newWriteTestHandler(t, nil)
+	createForDelete(t, send)
 	info.typeConverter = func() (managedfields.TypeConverter, error) { return nil, errors.New("broken schema") }
+	testHandlerRefusesWrites(t, send)
+}
+
+func TestHandlerRefusesWritesWithoutValidator(t *testing.T) {
+	_, info, send := newWriteTestHandler(t, map[string]apiextensionsv1.JSONSchemaProps{"status": {Type: "object"}})
+	createForDelete(t, send)
+	working := info.statusValidators["v1beta1"]
+	broken := func() (apiservervalidation.SchemaValidator, error) { return nil, errors.New("broken schema") }
+	info.validators["v1beta1"], info.statusValidators["v1beta1"] = broken, broken
+	testHandlerRefusesWrites(t, send)
+
+	// A write of the status needs only the validator of the status.
+	info.statusValidators["v1beta1"] = working
+	if recorder := send("update", "a", "status", writeTestObject); recorder.Code != http.StatusNotFound {
+		t.Errorf("expected status 404, got %d: %s", recorder.Code, recorder.Body)
+	}
+}
+
+// createForDelete stores the object that testHandlerRefusesWrites deletes.
+func createForDelete(t *testing.T, send func(verb, name, subresource, body string) *httptest.ResponseRecorder) {
+	t.Helper()
+	if recorder := send("create", "", "", strings.Replace(writeTestObject, `"a"`, `"stored"`, 1)); recorder.Code != http.StatusCreated {
+		t.Fatalf("create: %d: %s", recorder.Code, recorder.Body)
+	}
+}
+
+func TestHandlerValidates(t *testing.T) {
+	properties := map[string]apiextensionsv1.JSONSchemaProps{
+		"num":    {Type: "string"},
+		"status": {Type: "object", Properties: map[string]apiextensionsv1.JSONSchemaProps{"count": {Type: "string"}}},
+	}
+	_, _, send := newWriteTestHandler(t, properties)
+	if recorder := send("list", "", "", ""); recorder.Code != http.StatusOK {
+		t.Fatalf("list: %d: %s", recorder.Code, recorder.Body)
+	}
+	// Only validators that are built after this line want integers.
+	properties["num"] = apiextensionsv1.JSONSchemaProps{Type: "integer"}
+	properties["status"].Properties["count"] = apiextensionsv1.JSONSchemaProps{Type: "integer"}
+	object := strings.Replace(writeTestObject, `"rows": [{"name": "b"}]`, `"num": %, "status": {"count": %}`, 1)
+	with := func(num, count string) string {
+		return strings.Replace(strings.Replace(object, "%", num, 1), "%", count, 1)
+	}
+	for _, test := range []struct {
+		verb, name, subresource, body string
+		status                        int
+		message                       string
+	}{
+		{"create", "", "", with(`"a"`, "1"), http.StatusUnprocessableEntity, "num: Invalid value"},
+		{"create", "", "", with("1", "1"), http.StatusCreated, ""},
+		{"patch", "a", "", `{"num": "a"}`, http.StatusUnprocessableEntity, "num: Invalid value"},
+		{"patch", "a", "status", `{"status": {"count": "a"}}`, http.StatusUnprocessableEntity, "status.count: Invalid value"},
+		{"patch", "a", "status", `{"status": {"count": 2}}`, http.StatusOK, ""},
+	} {
+		recorder := send(test.verb, test.name, test.subresource, test.body)
+		if recorder.Code != test.status || !strings.Contains(recorder.Body.String(), test.message) {
+			t.Errorf("%s %s %s: expected status %d and %q, got %d: %s", test.verb, test.subresource, test.body, test.status, test.message, recorder.Code, recorder.Body)
+		}
+	}
+}
+
+func testHandlerRefusesWrites(t *testing.T, send func(verb, name, subresource, body string) *httptest.ResponseRecorder) {
+	t.Helper()
 	for _, test := range []struct {
 		verb, name, subresource, body string
 		status                        int
 	}{
 		{"list", "", "", "", http.StatusOK},
 		{"get", "a", "", "", http.StatusNotFound},
-		{"delete", "a", "", "", http.StatusNotFound},
+		{"delete", "stored", "", "", http.StatusOK},
 		{"create", "", "", writeTestObject, http.StatusInternalServerError},
 		{"update", "a", "", writeTestObject, http.StatusInternalServerError},
 		{"patch", "a", "", "{}", http.StatusInternalServerError},

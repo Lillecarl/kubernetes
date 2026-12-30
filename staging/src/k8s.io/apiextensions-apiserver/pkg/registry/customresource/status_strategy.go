@@ -118,7 +118,7 @@ func (a statusStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Obj
 	}
 
 	// validate x-kubernetes-validations rules
-	if celValidator := a.customResourceStrategy.celValidator; celValidator != nil {
+	if celValidator := a.customResourceStrategy.getCELValidator(); celValidator != nil {
 		if has, err := hasBlockingErr(errs); has {
 			errs = append(errs, err)
 		} else {

@@ -18,8 +18,11 @@ package apiserver
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
+	apiservervalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/managedfields"
 )
@@ -34,5 +37,29 @@ func TestLazyTypeConverterBuildError(t *testing.T) {
 		if _, err := converter.TypedToObject(nil); !errors.Is(err, broken) {
 			t.Errorf("expected the build error, got %v", err)
 		}
+	}
+}
+
+func TestLazySchemaValidatorBuildsAtFirstUse(t *testing.T) {
+	props := &apiextensionsv1.JSONSchemaProps{Type: "string"}
+	validator := newLazySchemaValidator(props)
+	// Only a validator that is built after this line refuses a string.
+	props.Type = "integer"
+	for range 2 {
+		if errs := apiservervalidation.ValidateCustomResource(nil, "a", validator); len(errs) != 1 {
+			t.Errorf("expected one error, got %v", errs)
+		}
+		// The first use has built it.
+		props.Type = "string"
+	}
+}
+
+func TestLazySchemaValidatorBuildError(t *testing.T) {
+	validator := lazySchemaValidator(func() (apiservervalidation.SchemaValidator, error) { return nil, errors.New("broken schema") })
+	if errs := apiservervalidation.ValidateCustomResource(nil, "a", validator); len(errs) != 1 || !strings.Contains(errs[0].Error(), "broken schema") {
+		t.Errorf("expected the build error on create, got %v", errs)
+	}
+	if errs := apiservervalidation.ValidateCustomResourceUpdate(nil, "b", "a", validator); len(errs) != 1 || !strings.Contains(errs[0].Error(), "broken schema") {
+		t.Errorf("expected the build error on update, got %v", errs)
 	}
 }

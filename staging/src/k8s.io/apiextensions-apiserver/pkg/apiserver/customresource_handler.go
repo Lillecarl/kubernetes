@@ -166,6 +166,10 @@ type crdInfo struct {
 	// typeConverter tracks the managed fields of writes in all versions.
 	typeConverter lazyTypeConverter
 
+	// Validators of a custom resource and of its status, per version. A
+	// version without a schema for the status has no validator for it.
+	validators, statusValidators map[string]lazySchemaValidator
+
 	// storageVersion is the CRD version used when storing the object in etcd.
 	storageVersion string
 
@@ -380,10 +384,11 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 // withWriteParts builds what only writes use before it calls the handler. If
 // that fails, the write must not go on: the field manager only logs a failed
-// conversion, and then the object is stored with wrong managed fields.
+// conversion, and then the object is stored with wrong managed fields. A
+// validator that is not there is a fault of the server, not of the object.
 func withWriteParts(handler http.HandlerFunc, crdInfo *crdInfo, requestInfo *apirequest.RequestInfo) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		if err := crdInfo.prepareWrite(); err != nil {
+		if err := crdInfo.prepareWrite(requestInfo.APIVersion, requestInfo.Subresource); err != nil {
 			utilruntime.HandleError(fmt.Errorf("error preparing writes of %s.%s: %w", requestInfo.Resource, requestInfo.APIGroup, err))
 			responsewriters.ErrorNegotiated(
 				apierrors.NewInternalError(fmt.Errorf("error resolving resource")),
@@ -396,8 +401,18 @@ func withWriteParts(handler http.HandlerFunc, crdInfo *crdInfo, requestInfo *api
 }
 
 // prepareWrite builds what only writes use, at the first write.
-func (i *crdInfo) prepareWrite() error {
-	_, err := i.typeConverter()
+func (i *crdInfo) prepareWrite(version, subresource string) error {
+	if _, err := i.typeConverter(); err != nil {
+		return err
+	}
+	validator := i.validators[version]
+	if subresource == "status" {
+		validator = i.statusValidators[version]
+	}
+	if validator == nil {
+		return nil
+	}
+	_, err := validator()
 	return err
 }
 
@@ -720,6 +735,8 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 		structuralSchemas[v.Name] = s
 	}
 
+	validators, statusValidators := map[string]lazySchemaValidator{}, map[string]lazySchemaValidator{}
+
 	// Only writes compute managed fields.
 	typeConverter := lazyTypeConverter(sync.OnceValues(func() (managedfields.TypeConverter, error) {
 		r.typeConverterLock.Lock()
@@ -827,19 +844,12 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 			utilruntime.HandleError(err)
 			return nil, fmt.Errorf("the server could not properly serve the CR schema")
 		}
-		var internalSchemaProps *apiextensionsinternal.JSONSchemaProps
-		var internalValidationSchema *apiextensionsinternal.CustomResourceValidation
+		var schemaProps *apiextensionsv1.JSONSchemaProps
 		if validationSchema != nil {
-			internalValidationSchema = &apiextensionsinternal.CustomResourceValidation{}
-			if err := apiextensionsv1conversion.Convert_v1_CustomResourceValidation_To_apiextensions_CustomResourceValidation(validationSchema, internalValidationSchema, nil); err != nil {
-				return nil, fmt.Errorf("failed to convert CRD validation to internal version: %v", err)
-			}
-			internalSchemaProps = internalValidationSchema.OpenAPIV3Schema
+			schemaProps = validationSchema.OpenAPIV3Schema
 		}
-		validator, _, err := apiservervalidation.NewSchemaValidator(internalSchemaProps)
-		if err != nil {
-			return nil, err
-		}
+		validator := newLazySchemaValidator(schemaProps)
+		validators[v.Name] = validator
 
 		var statusSpec *apiextensionsinternal.CustomResourceSubresourceStatus
 		var statusValidator apiservervalidation.SchemaValidator
@@ -851,12 +861,10 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 				return nil, fmt.Errorf("failed converting CRD status subresource to internal version: %v", err)
 			}
 			// for the status subresource, validate only against the status schema
-			if internalValidationSchema != nil && internalValidationSchema.OpenAPIV3Schema != nil && internalValidationSchema.OpenAPIV3Schema.Properties != nil {
-				if statusSchema, ok := internalValidationSchema.OpenAPIV3Schema.Properties["status"]; ok {
-					statusValidator, _, err = apiservervalidation.NewSchemaValidator(&statusSchema)
-					if err != nil {
-						return nil, err
-					}
+			if schemaProps != nil {
+				if statusSchema, ok := schemaProps.Properties["status"]; ok {
+					statusValidators[v.Name] = newLazySchemaValidator(&statusSchema)
+					statusValidator = statusValidators[v.Name]
 				}
 			}
 		}
@@ -1090,6 +1098,8 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 		deprecated:          deprecated,
 		warnings:            warnings,
 		typeConverter:       typeConverter,
+		validators:          validators,
+		statusValidators:    statusValidators,
 		storageVersion:      storageVersion,
 		waitGroup:           &utilwaitgroup.SafeWaitGroup{},
 	}
@@ -1102,6 +1112,21 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 	r.customStorage.Store(storageMap2)
 
 	return ret, nil
+}
+
+// newLazySchemaValidator returns a validator that is built at the first write.
+func newLazySchemaValidator(schemaProps *apiextensionsv1.JSONSchemaProps) lazySchemaValidator {
+	return sync.OnceValues(func() (apiservervalidation.SchemaValidator, error) {
+		var internalSchemaProps *apiextensionsinternal.JSONSchemaProps
+		if schemaProps != nil {
+			internalSchemaProps = &apiextensionsinternal.JSONSchemaProps{}
+			if err := apiextensionsv1conversion.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(schemaProps, internalSchemaProps, nil); err != nil {
+				return nil, fmt.Errorf("failed to convert CRD validation to internal version: %w", err)
+			}
+		}
+		validator, _, err := apiservervalidation.NewSchemaValidator(internalSchemaProps)
+		return validator, err
+	})
 }
 
 // getStatusResetFields returns the reset fields which include all versions for the status subresource of the CRD.

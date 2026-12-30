@@ -17,8 +17,10 @@ limitations under the License.
 package apiserver
 
 import (
+	apiservervalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/managedfields"
+	"k8s.io/kube-openapi/pkg/validation/validate"
 	"sigs.k8s.io/structured-merge-diff/v7/typed"
 )
 
@@ -40,4 +42,32 @@ func (c lazyTypeConverter) TypedToObject(value *typed.TypedValue) (runtime.Objec
 		return nil, err
 	}
 	return converter.TypedToObject(value)
+}
+
+// lazySchemaValidator is a validator that is built at its first use. The
+// function builds it once, and returns the same result or error each time.
+type lazySchemaValidator func() (apiservervalidation.SchemaValidator, error)
+
+func (v lazySchemaValidator) Validate(value interface{}, options ...apiservervalidation.ValidationOption) *validate.Result {
+	validator, err := v()
+	if err != nil {
+		return invalid(err)
+	}
+	return validator.Validate(value, options...)
+}
+
+func (v lazySchemaValidator) ValidateUpdate(value, old interface{}, options ...apiservervalidation.ValidationOption) *validate.Result {
+	validator, err := v()
+	if err != nil {
+		return invalid(err)
+	}
+	return validator.ValidateUpdate(value, old, options...)
+}
+
+// invalid refuses a value that cannot be validated. A request does not get
+// here: withWriteParts has answered it.
+func invalid(err error) *validate.Result {
+	result := &validate.Result{}
+	result.AddErrors(err)
+	return result
 }

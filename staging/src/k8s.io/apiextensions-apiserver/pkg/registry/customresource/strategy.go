@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
 
@@ -55,10 +56,12 @@ type customResourceStrategy struct {
 	runtime.ObjectTyper
 	names.NameGenerator
 
-	namespaceScoped    bool
-	validator          customResourceValidator
-	structuralSchema   *structuralschema.Structural
-	celValidator       *cel.Validator
+	namespaceScoped  bool
+	validator        customResourceValidator
+	structuralSchema *structuralschema.Structural
+	// celValidator compiles the CEL programs on the first call. The copies of
+	// the strategy share the result.
+	celValidator       func() *cel.Validator
 	status             *apiextensions.CustomResourceSubresourceStatus
 	scale              *apiextensions.CustomResourceSubresourceScale
 	kind               schema.GroupVersionKind
@@ -72,8 +75,10 @@ type selectableField struct {
 }
 
 func NewStrategy(typer runtime.ObjectTyper, namespaceScoped bool, kind schema.GroupVersionKind, schemaValidator, statusSchemaValidator validation.SchemaValidator, structuralSchema *structuralschema.Structural, status *apiextensions.CustomResourceSubresourceStatus, scale *apiextensions.CustomResourceSubresourceScale, selectableFields []v1.SelectableField) customResourceStrategy {
-	var celValidator *cel.Validator
-	celValidator = cel.NewValidator(structuralSchema, true, celconfig.PerCallLimit) // CEL programs are compiled and cached here
+	// Only writes use the CEL programs. Many custom resources are only listed and watched.
+	celValidator := sync.OnceValue(func() *cel.Validator {
+		return cel.NewValidator(structuralSchema, true, celconfig.PerCallLimit) // CEL programs are compiled and cached here
+	})
 
 	strategy := customResourceStrategy{
 		ObjectTyper:     typer,
@@ -93,6 +98,14 @@ func NewStrategy(typer runtime.ObjectTyper, namespaceScoped bool, kind schema.Gr
 	}
 	strategy.selectableFieldSet = prepareSelectableFields(selectableFields)
 	return strategy
+}
+
+// getCELValidator returns nil if the schema has no validation rules.
+func (a customResourceStrategy) getCELValidator() *cel.Validator {
+	if a.celValidator == nil {
+		return nil
+	}
+	return a.celValidator()
 }
 
 func prepareSelectableFields(selectableFields []v1.SelectableField) []selectableField {
@@ -210,7 +223,7 @@ func (a customResourceStrategy) Validate(ctx context.Context, obj runtime.Object
 	errs = append(errs, structurallisttype.ValidateListSetsAndMaps(nil, a.structuralSchema, u.Object)...)
 
 	// validate x-kubernetes-validations rules
-	if celValidator := a.celValidator; celValidator != nil {
+	if celValidator := a.getCELValidator(); celValidator != nil {
 		if has, err := hasBlockingErr(errs); has {
 			errs = append(errs, err)
 		} else {
@@ -295,7 +308,7 @@ func (a customResourceStrategy) ValidateUpdate(ctx context.Context, obj, old run
 	}
 
 	// validate x-kubernetes-validations rules
-	if celValidator := a.celValidator; celValidator != nil {
+	if celValidator := a.getCELValidator(); celValidator != nil {
 		if has, err := hasBlockingErr(errs); has {
 			errs = append(errs, err)
 		} else {
