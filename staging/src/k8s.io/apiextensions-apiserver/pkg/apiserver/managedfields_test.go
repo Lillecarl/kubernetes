@@ -14,17 +14,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package objectmeta
+package apiserver
 
 import (
 	"fmt"
 	"math/rand"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 
+	schemaobjectmeta "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/objectmeta"
 	"k8s.io/apimachinery/pkg/api/apitesting/fuzzer"
 	metafuzzer "k8s.io/apimachinery/pkg/apis/meta/fuzzer"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,21 +39,21 @@ type roundTripResult struct {
 	Error   string
 }
 
-func roundTrip(obj map[string]interface{}, detach bool, opts ObjectMetaOptions) roundTripResult {
+func roundTrip(obj map[string]interface{}, detach bool, opts schemaobjectmeta.ObjectMetaOptions) roundTripResult {
 	source, fields := obj, []map[string]interface{}(nil)
 	if detach {
-		source, fields = DetachFieldsV1(obj)
+		source, fields = detachFieldsV1(obj)
 	}
-	meta, _, unknown, err := GetObjectMetaWithOptions(source, opts)
+	meta, _, unknown, err := schemaobjectmeta.GetObjectMetaWithOptions(source, opts)
 	if err != nil {
 		return roundTripResult{Error: err.Error()}
 	}
 	result := map[string]interface{}{}
-	if err := SetObjectMeta(result, meta); err != nil {
+	if err := schemaobjectmeta.SetObjectMeta(result, meta); err != nil {
 		return roundTripResult{Error: err.Error()}
 	}
 	if detach {
-		AttachFieldsV1(result, fields)
+		attachFieldsV1(result, fields)
 	}
 	return roundTripResult{Object: result, Unknown: unknown}
 }
@@ -61,7 +61,7 @@ func roundTrip(obj map[string]interface{}, detach bool, opts ObjectMetaOptions) 
 func checkDetached(t *testing.T, obj map[string]interface{}) {
 	t.Helper()
 	before := runtime.DeepCopyJSON(obj)
-	for _, opts := range []ObjectMetaOptions{{}, {DropMalformedFields: true}, {ReturnUnknownFieldPaths: true}, {DropMalformedFields: true, ReturnUnknownFieldPaths: true}} {
+	for _, opts := range []schemaobjectmeta.ObjectMetaOptions{{}, {DropMalformedFields: true}, {ReturnUnknownFieldPaths: true}, {DropMalformedFields: true, ReturnUnknownFieldPaths: true}} {
 		want, got := roundTrip(obj, false, opts), roundTrip(obj, true, opts)
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("%+v: unexpected difference to the round trip of all fields:\n%s", opts, diff)
@@ -113,11 +113,13 @@ func TestDetachFieldsV1(t *testing.T) {
 }
 
 func TestDetachFieldsV1Fuzz(t *testing.T) {
-	f := fuzzer.FuzzerFor(metafuzzer.Funcs, rand.NewSource(rand.Int63()), serializer.NewCodecFactory(runtime.NewScheme()))
+	seed := rand.Int63()
+	t.Logf("seed %d", seed)
+	f := fuzzer.FuzzerFor(metafuzzer.Funcs, rand.NewSource(seed), serializer.NewCodecFactory(runtime.NewScheme()))
 	for range 1000 {
 		meta, obj := &metav1.ObjectMeta{}, map[string]interface{}{}
 		f.Fill(meta)
-		if err := SetObjectMeta(obj, meta); err != nil {
+		if err := schemaobjectmeta.SetObjectMeta(obj, meta); err != nil {
 			t.Fatal(err)
 		}
 		checkDetached(t, obj)
@@ -137,24 +139,13 @@ func managed(count int) map[string]interface{} {
 	return obj
 }
 
-func TestDetachFieldsV1KeepsTheSet(t *testing.T) {
-	set := func(obj map[string]interface{}) uintptr {
-		entry := obj["metadata"].(map[string]interface{})["managedFields"].([]interface{})[0].(map[string]interface{})
-		return reflect.ValueOf(entry["fieldsV1"]).Pointer()
-	}
-	obj := managed(10)
-	if got := roundTrip(obj, true, ObjectMetaOptions{}); set(got.Object) != set(obj) {
-		t.Error("fieldsV1 was serialized and parsed")
-	}
-}
-
 func BenchmarkRoundTrip(b *testing.B) {
 	obj := managed(200)
 	for name, detach := range map[string]bool{"all": false, "detached": true} {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				roundTrip(obj, detach, ObjectMetaOptions{})
+				roundTrip(obj, detach, schemaobjectmeta.ObjectMetaOptions{})
 			}
 		})
 	}

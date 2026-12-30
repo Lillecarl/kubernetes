@@ -14,20 +14,20 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package objectmeta
+package apiserver
 
 import (
 	"maps"
 	"unicode/utf8"
 )
 
-// DetachFieldsV1 returns the metadata of obj without the fieldsV1 of its
+// detachFieldsV1 returns the metadata of obj without the fieldsV1 of its
 // managed fields, and these separately. The conversion to ObjectMeta and back
 // serializes fieldsV1 and parses it again, although the result is the same.
 //
 // The result is for GetObjectMetaWithOptions; obj does not change. After
-// SetObjectMeta, AttachFieldsV1 adds the fields again.
-func DetachFieldsV1(obj map[string]interface{}) (map[string]interface{}, []map[string]interface{}) {
+// SetObjectMeta, attachFieldsV1 adds the fields again.
+func detachFieldsV1(obj map[string]interface{}) (map[string]interface{}, []map[string]interface{}) {
 	metadata, ok := obj["metadata"].(map[string]interface{})
 	if !ok {
 		return obj, nil
@@ -56,9 +56,9 @@ func DetachFieldsV1(obj map[string]interface{}) (map[string]interface{}, []map[s
 	return map[string]interface{}{"metadata": metadata}, fields
 }
 
-// AttachFieldsV1 adds what DetachFieldsV1 returned to the managed fields of obj.
+// attachFieldsV1 adds what detachFieldsV1 returned to the managed fields of obj.
 // It does nothing if the managed fields were dropped because they are malformed.
-func AttachFieldsV1(obj map[string]interface{}, fields []map[string]interface{}) {
+func attachFieldsV1(obj map[string]interface{}, fields []map[string]interface{}) {
 	metadata, _ := obj["metadata"].(map[string]interface{})
 	entries, _ := metadata["managedFields"].([]interface{})
 	if len(entries) != len(fields) {
