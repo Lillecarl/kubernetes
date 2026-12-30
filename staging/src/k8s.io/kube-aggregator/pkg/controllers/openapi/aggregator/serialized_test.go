@@ -160,19 +160,58 @@ func TestInvalidLocalSpecKeepsLastValid(t *testing.T) {
 	static := &jsonHandler{kindsJSON(t, "static", 3, "Meta"), `"static"`}
 	crds := &jsonHandler{kindsJSON(t, "crds", 3, "Meta"), `"valid"`}
 	mux := http.NewServeMux()
-	buildAndRegisterSpecAggregator([]http.Handler{static, crds}, mux)
+	s := buildAndRegisterSpecAggregator([]http.Handler{static, crds}, mux)
 	valid := getJSON(t, mux)
 
-	crds.json, crds.etag = crds.json[:len(crds.json)/2], `"invalid"`
-	for range 2 {
+	kinds := 3
+	for name, invalid := range map[string][]byte{
+		"malformed": crds.json[:len(crds.json)/2],
+		"empty":     {},
+		"array":     []byte(`[]`),
+	} {
+		crds.json, crds.etag = invalid, `"`+name+`"`
+		for range 2 {
+			if got := getJSON(t, mux); !bytes.Equal(got, valid) {
+				t.Errorf("%s: expected the last valid spec\ngot %s", name, got)
+			}
+		}
+
+		// The other servers still publish their changes.
+		kinds++
+		static.json, static.etag = kindsJSON(t, "static", kinds, "Meta"), fmt.Sprintf(`"static %d"`, kinds)
+		valid = getJSON(t, mux)
+		expectPath(t, parseJSON(t, valid), fmt.Sprintf("/apis/static/v1/kind%d", kinds-1))
+		expectPath(t, parseJSON(t, valid), "/apis/crds/v1/kind2")
+
+		// A new API service replaces the merge function.
+		if err := s.AddUpdateAPIService(newAPIService(name, "v1"), http.NotFoundHandler()); err != nil {
+			t.Fatal(err)
+		}
 		if got := getJSON(t, mux); !bytes.Equal(got, valid) {
-			t.Errorf("expected the last valid spec\ngot %s", got)
+			t.Errorf("%s: expected the last valid spec after a new API service\ngot %s", name, got)
 		}
 	}
 
 	crds.json, crds.etag = kindsJSON(t, "crds", 5, "Meta"), `"valid again"`
 	if got := getJSON(t, mux); !bytes.Contains(got, []byte("crds.Kind4")) {
 		t.Errorf("the new valid spec is not served\ngot %s", got)
+	}
+	crds.json, crds.etag = []byte(`{`), `"invalid again"`
+	if got := getJSON(t, mux); !bytes.Contains(got, []byte("crds.Kind4")) {
+		t.Errorf("expected the last valid spec, not the first\ngot %s", got)
+	}
+}
+
+func TestInvalidFirstLocalSpecIsLeftOut(t *testing.T) {
+	for _, invalid := range []string{"", "{", "[]"} {
+		static := &jsonHandler{kindsJSON(t, "static", 1, "Meta"), `"static"`}
+		crds := &jsonHandler{[]byte(invalid), `"invalid"`}
+		mux := http.NewServeMux()
+		buildAndRegisterSpecAggregator([]http.Handler{static, crds}, mux)
+		expectPath(t, parseJSON(t, getJSON(t, mux)), "/apis/static/v1/kind0")
+
+		crds.json, crds.etag = kindsJSON(t, "crds", 1, "Meta"), `"valid"`
+		expectPath(t, parseJSON(t, getJSON(t, mux)), "/apis/crds/v1/kind0")
 	}
 }
 
@@ -260,6 +299,31 @@ func TestDownloadOfRemoteSpec(t *testing.T) {
 	for range 2 {
 		if _, _, err := d.Get(); err == nil {
 			t.Error("expected an error for an invalid spec")
+		}
+	}
+}
+
+func TestSameEtagKeepsBytes(t *testing.T) {
+	data := kindsJSON(t, "g", 1, "Meta")
+	server := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Etag", `"one"`)
+		w.Write(data)
+	})
+	downloader := NewDownloader()
+	for name, d := range map[string]CacheableDownloader{
+		"local":  newLocalDownloader("local", &downloader, server),
+		"remote": NewCacheableDownloader("v1.g", &downloader, server, "/apis/g/v1/"),
+	} {
+		first, _, err := d.Get()
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, _, err := d.Get()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if &first[0] != &second[0] {
+			t.Errorf("%s: a second copy of the same spec", name)
 		}
 	}
 }

@@ -19,6 +19,7 @@ package aggregator
 import (
 	"bytes"
 	"crypto/sha512"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/util/responsewriter"
+	"k8s.io/klog/v2"
 	"k8s.io/kube-openapi/pkg/aggregator"
 	"k8s.io/kube-openapi/pkg/validation/spec"
 )
@@ -100,6 +102,16 @@ func (d *cacheableDownloader) get() ([]byte, string, error) {
 	case http.StatusNotModified:
 		// Nothing has changed, do nothing.
 	case http.StatusOK:
+		if len(json) == 0 {
+			// The last spec hides the error from the merge.
+			klog.Errorf("Empty OpenAPI spec of %s", d.name)
+			return nil, "", errors.New("the OpenAPI spec is empty")
+		}
+		if etag == d.etag {
+			// The server ignores If-None-Match. A new copy would stay next to
+			// the one that the merge used.
+			break
+		}
 		if !d.local {
 			if json, err = filterJSON(json, d.pathPrefix); err != nil {
 				return nil, "", err

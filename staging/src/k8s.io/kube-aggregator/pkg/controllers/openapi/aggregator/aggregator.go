@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	restful "github.com/emicklei/go-restful/v3"
@@ -67,12 +68,30 @@ type openAPISpecInfo struct {
 	apiService v1.APIService
 	// spec is the cached OpenAPI spec, serialized
 	spec cached.LastSuccess[[]byte]
+	// valid is the last spec that could be split for a merge, normally the
+	// same bytes as spec.
+	valid atomic.Pointer[[]byte]
 
 	// The downloader is used only for non-local apiservices to
 	// re-update the spec every so often.
 	// Calling Get() is not thread safe and should only be called by a single
 	// thread via the openapi controller.
 	downloader CacheableDownloader
+}
+
+// parse splits a serialized spec. The last valid one replaces an invalid one, so
+// that the changes of other specs are still published.
+func (i *openAPISpecInfo) parse(name string, json []byte) (*aggregator.RawSpec, error) {
+	parsed, err := aggregator.ParseRawSpec(json)
+	if err == nil {
+		i.valid.Store(&json)
+		return parsed, nil
+	}
+	klog.Errorf("Invalid OpenAPI spec of %s: %v", name, err)
+	if valid := i.valid.Load(); valid != nil {
+		return aggregator.ParseRawSpec(*valid)
+	}
+	return nil, err
 }
 
 type specAggregator struct {
@@ -189,8 +208,10 @@ func (s *specAggregator) buildMergeSpecLocked() cached.Value[[]byte] {
 	sortByPriority(apiServices)
 	caches := make([]cached.Value[[]byte], len(apiServices))
 	names := make([]string, len(apiServices))
+	infos := make([]*openAPISpecInfo, len(apiServices))
 	for i, apiService := range apiServices {
-		caches[i] = skipFailed(&(s.specsByAPIServiceName[apiService.Name].spec))
+		infos[i] = s.specsByAPIServiceName[apiService.Name]
+		caches[i] = skipFailed(&infos[i].spec)
 		names[i] = apiService.Name
 	}
 
@@ -201,10 +222,9 @@ func (s *specAggregator) buildMergeSpecLocked() cached.Value[[]byte] {
 			if len(specInfo.Value) == 0 {
 				continue
 			}
-			result, err := aggregator.ParseRawSpec(specInfo.Value)
+			result, err := infos[i].parse(names[i], specInfo.Value)
 			if err != nil {
-				// The last merged spec stays.
-				return nil, "", fmt.Errorf("invalid OpenAPI spec of %s: %w", names[i], err)
+				continue
 			}
 			if merged == nil {
 				// Paths, Definitions and parameters are set by MergeRawSpecs
