@@ -18,9 +18,11 @@ package openapi
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +30,7 @@ import (
 	"k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	"k8s.io/apiextensions-api/pkg/client/clientset/clientset/fake"
 	"k8s.io/apiextensions-api/pkg/client/informers/externalversions"
+	"k8s.io/kube-openapi/pkg/aggregator"
 	"k8s.io/kube-openapi/pkg/cached"
 	"k8s.io/kube-openapi/pkg/handler"
 
@@ -53,6 +56,71 @@ func TestBasicAddRemove(t *testing.T) {
 	env.pollForPathNotExists("/apis/stable.example.com/v1/coolfoos")
 	s = env.fetchOpenAPIOrDie()
 	env.expectNoPath(s, "/apis/stable.example.com/v1/coolfoos")
+}
+
+func TestFailedBuildDoesNotRepeatMerge(t *testing.T) {
+	var merges atomic.Int64
+	static, err := aggregator.ParseRawSpec([]byte(`{"swagger":"2.0","paths":{"/static":{}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticSource := cached.Func(func() (*aggregator.RawSpec, string, error) {
+		merges.Add(1)
+		return static, "static", nil
+	})
+	env := &testEnv{t: t, mux: http.NewServeMux()}
+	service := handler.NewOpenAPIService(&spec.Swagger{})
+	service.RegisterOpenAPIVersionedService("/openapi/v2", env.mux)
+
+	failing := coolFooCRD.DeepCopy()
+	failing.Spec.Versions[0].Schema = &v1.CustomResourceValidation{OpenAPIV3Schema: &v1.JSONSchemaProps{
+		Type: "object", Default: &v1.JSON{Raw: []byte("{")},
+	}}
+	c := &Controller{
+		openAPIService:   service,
+		staticSpecSource: staticSource,
+		specsByName: map[string]*specCache{
+			"valid":   createSpecCache(coolBarCRD, staticSource),
+			"failing": createSpecCache(failing, staticSource),
+		},
+	}
+	c.updateSpecLocked()
+	fetch := func() *spec.Swagger {
+		s := env.fetchOpenAPIOrDie()
+		env.expectPath(s, "/static")
+		env.expectPath(s, "/apis/stable.example.com/v1/coolbars")
+		return s
+	}
+	env.expectNoPath(fetch(), "/apis/stable.example.com/v1/coolfoos")
+	before := merges.Load()
+	fetch()
+	if merges.Load() != before {
+		t.Error("a request without a change merged the specs again")
+	}
+
+	solved := coolFooCRD.DeepCopy()
+	solved.Generation = 2
+	c.specsByName["failing"].update(solved)
+	env.expectPath(fetch(), "/apis/stable.example.com/v1/coolfoos")
+}
+
+func TestFailedStaticSpecBuildsNoCRD(t *testing.T) {
+	staticErr := errors.New("failed")
+	s := createSpecCache(coolFooCRD, cached.Func(func() (*aggregator.RawSpec, string, error) {
+		return &aggregator.RawSpec{}, "", staticErr
+	}))
+	get := func() {
+		if _, _, err := s.mergedVersionSpec.Get(); !errors.Is(err, staticErr) {
+			t.Errorf("unexpected error %v", err)
+		}
+	}
+	if allocs := testing.AllocsPerRun(10, get); allocs > 100 {
+		t.Errorf("the spec of the CRD was built: %v allocations", allocs)
+	}
+	staticErr = nil
+	if spec, etag, err := s.mergedVersionSpec.Get(); err != nil || etag == "" || len(spec) == 0 {
+		t.Errorf("expected a spec after the static spec is there, got etag %q, error %v", etag, err)
+	}
 }
 
 func TestTwoCRDsSameGroup(t *testing.T) {
