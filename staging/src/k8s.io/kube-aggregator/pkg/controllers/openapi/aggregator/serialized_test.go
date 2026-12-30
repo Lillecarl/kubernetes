@@ -264,6 +264,24 @@ func TestDownloadOfRemoteSpec(t *testing.T) {
 	}
 }
 
+func TestFailedDownloadKeepsLastSpec(t *testing.T) {
+	mux := http.NewServeMux()
+	s := buildAndRegisterSpecAggregator(nil, mux)
+	server := &jsonHandler{kindsJSON(t, "g", 1, "Meta"), `"valid"`}
+	if err := s.AddUpdateAPIService(newAPIService("g", "v1"), server); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateAPIServiceSpec("v1.g"); err != nil {
+		t.Fatal(err)
+	}
+	// Nobody requests the merged spec here.
+	server.json, server.etag = []byte(`{`), `"invalid"`
+	if err := s.UpdateAPIServiceSpec("v1.g"); err == nil {
+		t.Fatal("expected an error")
+	}
+	expectPath(t, parseJSON(t, getJSON(t, mux)), "/apis/g/v1/kind0")
+}
+
 // BenchmarkLocalSpecChange measures a request after the spec of one of two
 // local delegates changed, and the memory that is in use afterwards.
 func BenchmarkLocalSpecChange(b *testing.B) {

@@ -219,6 +219,10 @@ func (c *Controller) updateGroupVersion(gv schema.GroupVersion) error {
 
 	// Merge on the first request: at startup this is called for each CRD.
 	c.openAPIV3Service.UpdateGroupVersionJSONLazy(groupVersionToOpenAPIV3Path(gv), cached.Once(cached.Func(func() ([]byte, string, error) {
+		if len(specs) == 1 {
+			// Most group versions have one CRD. Do not hold its spec twice.
+			return specs[0], uuid.New().String(), nil
+		}
 		merged, err := builder.MergeSerializedSpecsV3(specs...)
 		return merged, uuid.New().String(), err
 	})))
