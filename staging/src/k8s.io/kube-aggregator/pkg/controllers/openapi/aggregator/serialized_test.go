@@ -196,8 +196,18 @@ func TestFailedServiceDoesNotRepeatMerge(t *testing.T) {
 		t.Fatal("expected an error")
 	}
 	merged := s.buildMergeSpecLocked()
-	if _, _, err := merged.Get(); err != nil {
+	doc, etag, err := merged.Get()
+	if err != nil {
 		t.Fatal(err)
+	}
+	for range 2 {
+		gotDoc, gotEtag, gotErr := merged.Get()
+		if gotErr != nil {
+			t.Fatal(gotErr)
+		}
+		if gotEtag != etag || gotDoc.SHA512() != doc.SHA512() {
+			t.Errorf("a repeated read changed the merged spec: etag %q, want %q", gotEtag, etag)
+		}
 	}
 	if allocs := testing.AllocsPerRun(10, func() { merged.Get() }); allocs > 50 {
 		t.Errorf("the specs were merged again without a change: %v allocations", allocs)
@@ -246,8 +256,18 @@ func TestDownloadOfRemoteSpec(t *testing.T) {
 	server := &jsonHandler{kindsJSON(t, "g", 1, "Meta"), ""}
 	d := NewCacheableDownloader("v1.g", &downloader, server, "/apis/g/v1/")
 
-	if _, _, err := d.Get(); err != nil {
+	doc, etag, err := d.Get()
+	if err != nil {
 		t.Fatal(err)
+	}
+	for range 2 {
+		gotDoc, gotEtag, gotErr := d.Get()
+		if gotErr != nil {
+			t.Fatal(gotErr)
+		}
+		if gotEtag != etag || gotDoc.SHA512() != doc.SHA512() {
+			t.Errorf("a repeated read changed the spec: etag %q, want %q", gotEtag, etag)
+		}
 	}
 	if allocs := testing.AllocsPerRun(10, func() { d.Get() }); allocs > 100 {
 		t.Errorf("the spec of a server without etags was parsed again: %v allocations", allocs)
