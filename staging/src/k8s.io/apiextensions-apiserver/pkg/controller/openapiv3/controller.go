@@ -17,7 +17,6 @@ limitations under the License.
 package openapiv3
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -37,6 +36,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/kube-openapi/pkg/cached"
+	"k8s.io/kube-openapi/pkg/compressed"
 	"k8s.io/kube-openapi/pkg/handler3"
 
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
@@ -68,8 +68,8 @@ type Controller struct {
 
 // crdSpec is the spec of one version of a CRD.
 type crdSpec struct {
-	// json is the serialized spec. A parsed spec takes far more memory.
-	json []byte
+	// document is the serialized spec. A parsed spec takes far more memory.
+	document compressed.Document
 	// schemas are the names of the schemas that only this CRD defines.
 	schemas []string
 }
@@ -202,7 +202,7 @@ func (c *Controller) updateGroupVersion(gv schema.GroupVersion) error {
 	}
 
 	schemaNames := sets.New[string]()
-	specs := make([][]byte, 0, len(c.specsByGVandName[gv]))
+	specs := make([]compressed.Document, 0, len(c.specsByGVandName[gv]))
 	for _, name := range slices.Sorted(maps.Keys(c.specsByGVandName[gv])) {
 		spec := c.specsByGVandName[gv][name]
 		for _, schemaName := range spec.schemas {
@@ -214,19 +214,35 @@ func (c *Controller) updateGroupVersion(gv schema.GroupVersion) error {
 			}
 			schemaNames.Insert(schemaName)
 		}
-		specs = append(specs, spec.json)
+		specs = append(specs, spec.document)
 	}
 
 	// Merge on the first request: at startup this is called for each CRD.
-	c.openAPIV3Service.UpdateGroupVersionJSONLazy(groupVersionToOpenAPIV3Path(gv), cached.Once(cached.Func(func() ([]byte, string, error) {
-		if len(specs) == 1 {
-			// Most group versions have one CRD. Do not hold its spec twice.
-			return specs[0], uuid.New().String(), nil
-		}
-		merged, err := builder.MergeSerializedSpecsV3(specs...)
+	c.openAPIV3Service.UpdateGroupVersionDocumentLazy(groupVersionToOpenAPIV3Path(gv), cached.Once(cached.Func(func() (compressed.Document, string, error) {
+		merged, err := mergeSpecs(specs)
 		return merged, uuid.New().String(), err
 	})))
 	return nil
+}
+
+func mergeSpecs(specs []compressed.Document) (compressed.Document, error) {
+	if len(specs) == 1 {
+		// Most group versions have one CRD. Do not hold its spec twice.
+		return specs[0], nil
+	}
+	serialized := make([][]byte, 0, len(specs))
+	for _, spec := range specs {
+		data, err := spec.Bytes()
+		if err != nil {
+			return compressed.Document{}, err
+		}
+		serialized = append(serialized, data)
+	}
+	merged, err := builder.MergeSerializedSpecsV3(serialized...)
+	if err != nil {
+		return compressed.Document{}, err
+	}
+	return compressed.New(merged), nil
 }
 
 func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition, name, versionName string, v3 crdSpec) error {
@@ -244,7 +260,7 @@ func (c *Controller) updateCRDSpec(crd *apiextensionsv1.CustomResourceDefinition
 
 	oldSpec, ok := c.specsByGVandName[gv][name]
 	if ok {
-		if bytes.Equal(oldSpec.json, v3.json) {
+		if oldSpec.document.SHA512() == v3.document.SHA512() {
 			// no changes to CRD
 			return nil
 		}
@@ -289,7 +305,7 @@ func (c *Controller) buildV3Spec(crd *apiextensionsv1.CustomResourceDefinition, 
 		return err
 	}
 
-	c.updateCRDSpec(crd, name, versionName, crdSpec{json: serialized, schemas: builder.OwnSchemasV3(v3)})
+	c.updateCRDSpec(crd, name, versionName, crdSpec{document: compressed.New(serialized), schemas: builder.OwnSchemasV3(v3)})
 	return nil
 }
 

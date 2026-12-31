@@ -118,7 +118,7 @@ func TestFailedStaticSpecBuildsNoCRD(t *testing.T) {
 		t.Errorf("the spec of the CRD was built: %v allocations", allocs)
 	}
 	staticErr = nil
-	if spec, etag, err := s.mergedVersionSpec.Get(); err != nil || etag == "" || len(spec) == 0 {
+	if document, etag, err := s.mergedVersionSpec.Get(); err != nil || etag == "" || document.IsZero() {
 		t.Errorf("expected a spec after the static spec is there, got etag %q, error %v", etag, err)
 	}
 }

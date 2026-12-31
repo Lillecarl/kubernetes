@@ -28,13 +28,14 @@ import (
 	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/util/responsewriter"
 	"k8s.io/kube-openapi/pkg/aggregator"
+	"k8s.io/kube-openapi/pkg/compressed"
 	"k8s.io/kube-openapi/pkg/validation/spec"
 )
 
 type CacheableDownloader interface {
 	UpdateHandler(http.Handler)
 	// Get returns the serialized spec, its etag and an error.
-	Get() ([]byte, string, error)
+	Get() (compressed.Document, string, error)
 }
 
 // cacheableDownloader is a downloader that will always return the data
@@ -45,9 +46,9 @@ type cacheableDownloader struct {
 	// handler is the http Handler for the apiservice that can be replaced
 	handler atomic.Pointer[http.Handler]
 	etag    string
-	// json is the serialized spec. A parsed spec takes several times the
-	// memory, and the specs are merged without parsing them.
-	json []byte
+	// document is the serialized spec, compressed. A parsed spec takes far
+	// more memory, and the specs are merged without parsing them.
+	document compressed.Document
 	// local is set for a delegate in this process. Its spec is used as it is.
 	local bool
 	// pathPrefix limits the spec of a remote apiservice.
@@ -82,37 +83,45 @@ func (d *cacheableDownloader) UpdateHandler(handler http.Handler) {
 	d.handler.Store(&handler)
 }
 
-func (d *cacheableDownloader) Get() ([]byte, string, error) {
-	json, etag, err := d.get()
+func (d *cacheableDownloader) Get() (compressed.Document, string, error) {
+	document, etag, err := d.get()
 	if err != nil {
-		return json, etag, fmt.Errorf("failed to download %v: %v", d.name, err)
+		return document, etag, fmt.Errorf("failed to download %v: %v", d.name, err)
 	}
-	return json, etag, err
+	return document, etag, err
 }
 
-func (d *cacheableDownloader) get() ([]byte, string, error) {
+func (d *cacheableDownloader) get() (compressed.Document, string, error) {
 	h := *d.handler.Load()
-	json, etag, status, err := d.downloader.downloadJSON(h, d.etag)
+	body, isGzip, etag, status, err := d.downloader.download(h, d.etag, d.local)
 	if err != nil {
-		return nil, "", err
+		return compressed.Document{}, "", err
 	}
 	switch status {
 	case http.StatusNotModified:
 		// Nothing has changed, do nothing.
 	case http.StatusOK:
-		if !d.local {
-			if json, err = filterJSON(json, d.pathPrefix); err != nil {
-				return nil, "", err
+		var document compressed.Document
+		if isGzip {
+			// The buffer of the response can be larger than its content.
+			if document, err = compressed.FromGzip(bytes.Clone(body)); err != nil {
+				return compressed.Document{}, "", err
 			}
+		} else {
+			if !d.local {
+				if body, err = filterJSON(body, d.pathPrefix); err != nil {
+					return compressed.Document{}, "", err
+				}
+			}
+			document = compressed.New(body)
 		}
-		d.etag = etag
-		d.json = json
+		d.document, d.etag = document, etag
 	case http.StatusNotFound:
-		return nil, "", ErrAPIServiceNotFound
+		return compressed.Document{}, "", ErrAPIServiceNotFound
 	default:
-		return nil, "", fmt.Errorf("invalid status code: %v", status)
+		return compressed.Document{}, "", fmt.Errorf("invalid status code: %v", status)
 	}
-	return d.json, d.etag, nil
+	return d.document, d.etag, nil
 }
 
 func filterJSON(json []byte, pathPrefix string) ([]byte, error) {
@@ -146,7 +155,7 @@ func etagFor(data []byte) string {
 // Download downloads openAPI spec from /openapi/v2 endpoint of the given handler.
 // httpStatus is only valid if err == nil
 func (s *Downloader) Download(handler http.Handler, etag string) (returnSpec *spec.Swagger, newEtag string, httpStatus int, err error) {
-	json, newEtag, httpStatus, err := s.downloadJSON(handler, etag)
+	json, _, newEtag, httpStatus, err := s.download(handler, etag, false)
 	if err != nil || httpStatus != http.StatusOK {
 		return nil, newEtag, httpStatus, err
 	}
@@ -157,16 +166,20 @@ func (s *Downloader) Download(handler http.Handler, etag string) (returnSpec *sp
 	return openAPISpec, newEtag, httpStatus, nil
 }
 
-// downloadJSON is Download without parsing the spec.
-func (s *Downloader) downloadJSON(handler http.Handler, etag string) (json []byte, newEtag string, httpStatus int, err error) {
+// download is Download without parsing the spec. With acceptGzip, the body can be in gzip: a local
+// delegate holds that form already.
+func (s *Downloader) download(handler http.Handler, etag string, acceptGzip bool) (body []byte, isGzip bool, newEtag string, httpStatus int, err error) {
 	handler = s.handlerWithUser(handler, &user.DefaultInfo{Name: aggregatorUser})
 	handler = http.TimeoutHandler(handler, specDownloadTimeout, "request timed out")
 
 	req, err := http.NewRequest("GET", "/openapi/v2", nil)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, false, "", 0, err
 	}
 	req.Header.Add("Accept", "application/json")
+	if acceptGzip {
+		req.Header.Add("Accept-Encoding", "gzip")
+	}
 
 	// Only pass eTag if it is not generated locally
 	if len(etag) > 0 && !strings.HasPrefix(etag, locallyGeneratedEtagPrefix) {
@@ -179,12 +192,12 @@ func (s *Downloader) downloadJSON(handler http.Handler, etag string) (json []byt
 	switch writer.RespCode() {
 	case http.StatusNotModified:
 		if len(etag) == 0 {
-			return nil, etag, http.StatusNotModified, fmt.Errorf("http.StatusNotModified is not allowed in absence of etag")
+			return nil, false, etag, http.StatusNotModified, fmt.Errorf("http.StatusNotModified is not allowed in absence of etag")
 		}
-		return nil, etag, http.StatusNotModified, nil
+		return nil, false, etag, http.StatusNotModified, nil
 	case http.StatusNotFound:
 		// Gracefully skip 404, assuming the server won't provide any spec
-		return nil, "", http.StatusNotFound, nil
+		return nil, false, "", http.StatusNotFound, nil
 	case http.StatusOK:
 		newEtag = writer.Header().Get("Etag")
 		if len(newEtag) == 0 {
@@ -195,13 +208,13 @@ func (s *Downloader) downloadJSON(handler http.Handler, etag string) (json []byt
 				// to the function generated previously by us. Just compare etags and
 				// return StatusNotModified if they are the same.
 				if etag == newEtag {
-					return nil, etag, http.StatusNotModified, nil
+					return nil, false, etag, http.StatusNotModified, nil
 				}
 			}
 		}
-		// The buffer of the writer grows in steps and can be larger than its content.
-		return bytes.Clone(writer.Data()), newEtag, http.StatusOK, nil
+		isGzip = acceptGzip && writer.Header().Get("Content-Encoding") == "gzip"
+		return writer.Data(), isGzip, newEtag, http.StatusOK, nil
 	default:
-		return nil, "", 0, fmt.Errorf("failed to retrieve openAPI spec, http error: %s", writer.String())
+		return nil, false, "", 0, fmt.Errorf("failed to retrieve openAPI spec, http error: %s", writer.String())
 	}
 }

@@ -167,6 +167,12 @@ type inputVersion struct {
 
 func (c *listMerger[T, V]) prepareResultsLocked() []Result[T] {
 	cacheResults := make([]Result[T], len(c.delegates))
+	if len(c.delegates) == 1 {
+		// No other goroutine: nothing there would recover from a panic, so it
+		// would end the process.
+		cacheResults[0].Value, cacheResults[0].Etag, cacheResults[0].Err = c.delegates[0].Get()
+		return cacheResults
+	}
 	ch := make(chan struct {
 		int
 		Result[T]
@@ -211,11 +217,13 @@ func (c *listMerger[T, V]) Get() (V, string, error) {
 	defer c.lock.Unlock()
 	cacheResults := c.prepareResultsLocked()
 	if c.needsRunningLocked(cacheResults) {
-		c.merged = make([]inputVersion, len(cacheResults))
-		for i, r := range cacheResults {
-			c.merged[i] = inputVersion{etag: r.Etag, failed: r.Err != nil}
-		}
 		c.result.Value, c.result.Etag, c.result.Err = c.mergeFn(cacheResults)
+		// After the merge: if it panics, the next call runs it again.
+		merged := make([]inputVersion, len(cacheResults))
+		for i, r := range cacheResults {
+			merged[i] = inputVersion{etag: r.Etag, failed: r.Err != nil}
+		}
+		c.merged = merged
 	}
 	return c.result.Value, c.result.Etag, c.result.Err
 }
@@ -235,26 +243,16 @@ func Transform[T, V any](transformerFn func(T, string, error) (V, string, error)
 	}, []Value[T]{source})
 }
 
-// Once calls Value[T].Get() lazily and only once, even in case of an error result.
+// Once calls Value[T].Get() lazily and only once, even in case of an error
+// result. It releases Value[T] then.
 func Once[T any](d Value[T]) Value[T] {
-	return &once[T]{
-		data: d,
-	}
-}
-
-type once[T any] struct {
-	once   sync.Once
-	data   Value[T]
-	result Result[T]
-}
-
-func (c *once[T]) Get() (T, string, error) {
-	c.once.Do(func() {
-		c.result.Value, c.result.Etag, c.result.Err = c.data.Get()
-		// The source is never called again. Release what it holds.
-		c.data = nil
+	get := sync.OnceValue(func() Result[T] {
+		value, etag, err := d.Get()
+		return Result[T]{Value: value, Etag: etag, Err: err}
 	})
-	return c.result.Value, c.result.Etag, c.result.Err
+	return Func(func() (T, string, error) {
+		return get().Get()
+	})
 }
 
 // Replaceable extends the Value[T] interface with the ability to change the
@@ -287,10 +285,8 @@ var _ Replaceable[[]byte] = &LastSuccess[[]byte]{}
 func (c *LastSuccess[T]) Get() (T, string, error) {
 	value, etag, err := c.Atomic.Get()
 	if err == nil {
-		// Replace the previous success, also when the etag is the same:
-		// otherwise the value it holds can never be garbage collected.
-		c.success.Store(&Result[T]{Value: value, Etag: etag})
-		return value, etag, nil
+		c.success.Store(&Result[T]{Value: value, Etag: etag, Err: err})
+		return value, etag, err
 	}
 
 	if success := c.success.Load(); success != nil {

@@ -20,16 +20,19 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"runtime"
+	"slices"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
 	"k8s.io/kube-openapi/pkg/aggregator"
 	"k8s.io/kube-openapi/pkg/cached"
+	"k8s.io/kube-openapi/pkg/handler"
 	"k8s.io/kube-openapi/pkg/validation/spec"
 )
 
@@ -193,16 +196,21 @@ func TestFailedServiceDoesNotRepeatMerge(t *testing.T) {
 		t.Fatal("expected an error")
 	}
 	merged := s.buildMergeSpecLocked()
-	first, _, err := merged.Get()
+	doc, etag, err := merged.Get()
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, _, err := merged.Get()
-	if err != nil {
-		t.Fatal(err)
+	for range 2 {
+		gotDoc, gotEtag, gotErr := merged.Get()
+		if gotErr != nil {
+			t.Fatal(gotErr)
+		}
+		if gotEtag != etag || gotDoc.SHA512() != doc.SHA512() {
+			t.Errorf("a repeated read changed the merged spec: etag %q, want %q", gotEtag, etag)
+		}
 	}
-	if &first[0] != &second[0] {
-		t.Error("the specs were merged again without a change")
+	if allocs := testing.AllocsPerRun(10, func() { merged.Get() }); allocs > 50 {
+		t.Errorf("the specs were merged again without a change: %v allocations", allocs)
 	}
 }
 
@@ -248,12 +256,21 @@ func TestDownloadOfRemoteSpec(t *testing.T) {
 	server := &jsonHandler{kindsJSON(t, "g", 1, "Meta"), ""}
 	d := NewCacheableDownloader("v1.g", &downloader, server, "/apis/g/v1/")
 
-	first, etag, err := d.Get()
+	doc, etag, err := d.Get()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second, secondEtag, err := d.Get(); err != nil || secondEtag != etag || &first[0] != &second[0] {
-		t.Errorf("the spec of a server without etags was parsed again: %v", err)
+	for range 2 {
+		gotDoc, gotEtag, gotErr := d.Get()
+		if gotErr != nil {
+			t.Fatal(gotErr)
+		}
+		if gotEtag != etag || gotDoc.SHA512() != doc.SHA512() {
+			t.Errorf("a repeated read changed the spec: etag %q, want %q", gotEtag, etag)
+		}
+	}
+	if allocs := testing.AllocsPerRun(10, func() { d.Get() }); allocs > 100 {
+		t.Errorf("the spec of a server without etags was parsed again: %v allocations", allocs)
 	}
 
 	server.json, server.etag = []byte(`{"paths":[]}`), `"invalid"`
@@ -261,6 +278,55 @@ func TestDownloadOfRemoteSpec(t *testing.T) {
 		if _, _, err := d.Get(); err == nil {
 			t.Error("expected an error for an invalid spec")
 		}
+	}
+}
+
+func TestOnlyLocalServersAreAskedForGzip(t *testing.T) {
+	var got string
+	server := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Accept-Encoding")
+		w.Write(kindsJSON(t, "g", 1, "Meta"))
+	})
+	downloader := NewDownloader()
+	for _, tc := range []struct {
+		d    CacheableDownloader
+		want string
+	}{
+		{newLocalDownloader("local", &downloader, server), "gzip"},
+		{NewCacheableDownloader("remote", &downloader, server, "/apis/g/v1/"), ""},
+	} {
+		if _, _, err := tc.d.Get(); err != nil {
+			t.Fatal(err)
+		}
+		if got != tc.want {
+			t.Errorf("expected Accept-Encoding %q, got %q", tc.want, got)
+		}
+	}
+}
+
+func TestLocalOpenAPIService(t *testing.T) {
+	delegate := http.NewServeMux()
+	service := handler.NewOpenAPIService(parseJSON(t, kindsJSON(t, "first", 20, "Meta")))
+	service.RegisterOpenAPIVersionedService("/openapi/v2", delegate)
+	var responses []string
+	recorded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recorder := httptest.NewRecorder()
+		delegate.ServeHTTP(recorder, r)
+		responses = append(responses, fmt.Sprint(recorder.Code, recorder.Header().Get("Content-Encoding")))
+		maps.Copy(w.Header(), recorder.Header())
+		w.WriteHeader(recorder.Code)
+		w.Write(recorder.Body.Bytes())
+	})
+	mux := http.NewServeMux()
+	buildAndRegisterSpecAggregator([]http.Handler{recorded}, mux)
+
+	expectPath(t, parseJSON(t, getJSON(t, mux)), "/apis/first/v1/kind19")
+	responses = nil
+	getJSON(t, mux)
+	service.UpdateSpec(parseJSON(t, kindsJSON(t, "second", 20, "Meta")))
+	expectPath(t, parseJSON(t, getJSON(t, mux)), "/apis/second/v1/kind19")
+	if expected := []string{"304", "200gzip"}; !slices.Equal(responses, expected) {
+		t.Errorf("expected the responses %q, got %q", expected, responses)
 	}
 }
 

@@ -17,6 +17,8 @@ limitations under the License.
 package aggregator
 
 import (
+	"bytes"
+	"compress/gzip"
 	"fmt"
 	"net/http"
 	"testing"
@@ -111,4 +113,57 @@ func TestDownloadOpenAPISpec(t *testing.T) {
 	actualSpec, actualEtag, _, err = s.Download(
 		handlerTest{data: []byte("{\"id\": \"test\"}"), etag: "etag_test1"}, "etag_test2")
 	assert.NoError(t, assertDownloadedSpec(actualSpec, actualEtag, err, "test", "etag_test1"))
+}
+
+// A small gzip document can have a very large content, so a remote server may not send one.
+func TestDownloadAcceptsGzipOnlyIfAsked(t *testing.T) {
+	var body bytes.Buffer
+	writer := gzip.NewWriter(&body)
+	if _, err := writer.Write([]byte(`{"swagger":"2.0","paths":{"/apis/g/v1/":{}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	always := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Write(body.Bytes())
+	})
+
+	if _, _, err := newLocalDownloader("local", &Downloader{}, always).Get(); err != nil {
+		t.Errorf("a local server: %v", err)
+	}
+	if _, _, err := NewCacheableDownloader("remote", &Downloader{}, always, "/apis/g/v1/").Get(); err == nil {
+		t.Error("expected an error for a remote server")
+	}
+}
+
+func TestDocumentStaysAfterBrokenGzip(t *testing.T) {
+	valid := true
+	local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !valid {
+			w.Header().Set("Etag", `"broken"`)
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write([]byte("broken"))
+			return
+		}
+		w.Header().Set("Etag", `"valid"`)
+		if r.Header.Get("If-None-Match") == `"valid"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Write([]byte(`{"swagger":"2.0","paths":{}}`))
+	})
+	d := newLocalDownloader("local", &Downloader{}, local)
+	if _, _, err := d.Get(); err != nil {
+		t.Fatal(err)
+	}
+	valid = false
+	if _, _, err := d.Get(); err == nil {
+		t.Fatal("expected an error")
+	}
+	valid = true
+	if document, _, err := d.Get(); err != nil || document.IsZero() {
+		t.Errorf("expected the document of the etag, got an empty one, error %v", err)
+	}
 }
