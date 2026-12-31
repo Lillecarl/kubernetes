@@ -117,6 +117,41 @@ func TestSyncBuildsOncePerGeneration(t *testing.T) {
 	expect("established again", "widget-third")
 }
 
+func TestSyncRemovesVersions(t *testing.T) {
+	e := newTestEnv(t)
+	widgets := func(generation int64, served map[string]bool) *apiextensionsv1.CustomResourceDefinition {
+		crd := newWidgets("uid", generation, "text")
+		version := crd.Spec.Versions[0]
+		crd.Spec.Versions = nil
+		for _, name := range []string{"v1", "v2"} {
+			if isServed, exists := served[name]; exists {
+				v := *version.DeepCopy()
+				v.Name, v.Served, v.Storage = name, isServed, name == "v1"
+				crd.Spec.Versions = append(crd.Spec.Versions, v)
+			}
+		}
+		return crd
+	}
+	for i, tc := range []struct {
+		name   string
+		served map[string]bool
+		want   bool
+	}{
+		{"served", map[string]bool{"v1": true, "v2": true}, true},
+		{"not served", map[string]bool{"v1": true, "v2": false}, false},
+		{"served again", map[string]bool{"v1": true, "v2": true}, true},
+		{"removed", map[string]bool{"v1": true}, false},
+	} {
+		e.set(t, widgets(int64(i+1), tc.served))
+		if e.published("/openapi/v3/apis/example.com/v1") == "" {
+			t.Errorf("%s: v1 is not published", tc.name)
+		}
+		if got := e.published("/openapi/v3/apis/example.com/v2") != ""; got != tc.want {
+			t.Errorf("%s: v2 published: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestSyncRepeatsFailedBuild(t *testing.T) {
 	env := newTestEnv(t)
 	env.set(t, newWidgets("uid", 1, "widget-first"))
@@ -131,5 +166,24 @@ func TestSyncRepeatsFailedBuild(t *testing.T) {
 	env.set(t, newWidgets("uid", 2, "widget-second"))
 	if !strings.Contains(env.published(widgetsPath), "widget-second") {
 		t.Error("the spec was not built again after an error")
+	}
+}
+
+func TestSyncRemovesVersionWhileAnotherFails(t *testing.T) {
+	env := newTestEnv(t)
+	first := newWidgets("uid", 1, "widget-first")
+	v2 := *first.Spec.Versions[0].DeepCopy()
+	v2.Name, v2.Storage = "v2", false
+	first.Spec.Versions = append(first.Spec.Versions, v2)
+	env.set(t, first)
+
+	second := newWidgets("uid", 2, "widget-invalid")
+	second.Spec.Versions[0].Schema.OpenAPIV3Schema.Default = &apiextensionsv1.JSON{Raw: []byte("{")}
+	env.set(t, second)
+	if !strings.Contains(env.published(widgetsPath), "widget-first") {
+		t.Error("the last valid spec of v1 is not published")
+	}
+	if env.published("/openapi/v3/apis/example.com/v2") != "" {
+		t.Error("the removed v2 is still published")
 	}
 }
